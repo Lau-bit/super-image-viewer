@@ -63,6 +63,8 @@ window.viewerAPI = {
 
   windowStartDrag: () => invoke('window_start_drag'),
   windowMinimize: () => invoke('window_minimize'),
+  // Every floating image viewer at once; resolves to how many were minimized.
+  minimizeImageWindows: () => invoke('minimize_image_windows'),
   windowClose: () => invoke('window_close'),
 
   openImageWindow: (path, rect, naturalWidth, naturalHeight) => invoke('open_image_window', {

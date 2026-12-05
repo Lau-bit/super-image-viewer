@@ -91,7 +91,7 @@ body.favorited #favorite-badge {
   position: absolute;
   top: 0;
   right: 0;
-  width: 110px;
+  width: 130px;
   height: 64px;
   display: flex;
   align-items: flex-start;
@@ -130,7 +130,9 @@ body.favorited #favorite-badge {
   line-height: 1;
 }
 
-#btn-drag:hover {
+/* Only close goes red; minimize gets the drag handle's neutral hover. */
+#btn-drag:hover,
+#btn-minimize:hover {
   background: rgba(40, 40, 40, 0.95);
   border-color: rgba(255, 255, 255, 0.45);
   color: #fff;

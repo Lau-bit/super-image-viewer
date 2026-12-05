@@ -2307,6 +2307,19 @@ fn window_minimize(window: WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|error| error.to_string())
 }
 
+/// Minimize every floating image viewer (`image-*` windows), whichever grid window opened it.
+/// The main/viewer grid windows are left alone — this is "get the pictures out of the way".
+#[tauri::command]
+fn minimize_image_windows(app: AppHandle) -> Result<usize, String> {
+    let mut count = 0;
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("image-") && window.minimize().is_ok() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 #[tauri::command]
 fn window_close(window: WebviewWindow) -> Result<(), String> {
     window.close().map_err(|error| error.to_string())
@@ -2603,6 +2616,7 @@ pub fn run() {
             set_window_chrome_hidden,
             window_start_drag,
             window_minimize,
+            minimize_image_windows,
             window_close,
             open_image_window,
             get_assigned_image_path,

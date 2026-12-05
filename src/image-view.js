@@ -4,11 +4,14 @@ const img = document.getElementById('image');
 const closeZone = document.getElementById('close-zone');
 const btnClose = document.getElementById('btn-close');
 const btnDrag = document.getElementById('btn-drag');
+const btnMinimize = document.getElementById('btn-minimize');
 const contextMenu = document.getElementById('context-menu');
 const menuFavorite = document.getElementById('menu-favorite');
 const menuFavoriteLists = document.getElementById('menu-favorite-lists');
 const menuCopy = document.getElementById('menu-copy');
 const menuReveal = document.getElementById('menu-reveal');
+const menuMinimize = document.getElementById('menu-minimize');
+const menuMinimizeAll = document.getElementById('menu-minimize-all');
 const menuClose = document.getElementById('menu-close');
 const statusEl = document.getElementById('status');
 
@@ -82,6 +85,20 @@ async function init() {
 
 function closeWindow() {
   window.viewerAPI.windowClose().catch(() => window.close());
+}
+
+function minimizeWindow() {
+  closeContextMenu();
+  window.viewerAPI.windowMinimize().catch(console.error);
+}
+
+// Every floating viewer, this one included — the main grid stays up.
+function minimizeAllImageWindows() {
+  closeContextMenu();
+  window.viewerAPI.minimizeImageWindows().catch((error) => {
+    console.error('Failed to minimize image windows:', error);
+    minimizeWindow();
+  });
 }
 
 async function copyImageToClipboard() {
@@ -309,6 +326,11 @@ img.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 btnClose.addEventListener('click', closeWindow);
+// Shift+click minimizes every floating image, the way Shift+M does.
+btnMinimize.addEventListener('click', (e) => {
+  if (e.shiftKey) minimizeAllImageWindows();
+  else minimizeWindow();
+});
 btnDrag.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   closeContextMenu();
@@ -370,6 +392,9 @@ menuReveal.addEventListener('click', () => {
   if (currentPath) window.viewerAPI.revealInFolder(currentPath).catch(console.error);
 });
 
+menuMinimize.addEventListener('click', minimizeWindow);
+menuMinimizeAll.addEventListener('click', minimizeAllImageWindows);
+
 menuClose.addEventListener('click', () => {
   closeContextMenu();
   closeWindow();
@@ -392,6 +417,13 @@ document.addEventListener('keydown', (e) => {
   if ((e.key === 'f' || e.key === 'F') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
     toggleFavorite();
+    return;
+  }
+  // M minimizes this image, Shift+M every floating image.
+  if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (e.shiftKey) minimizeAllImageWindows();
+    else minimizeWindow();
     return;
   }
   if (e.key === 'c' || e.key === 'C') {
