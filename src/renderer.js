@@ -176,7 +176,9 @@ const state = {
 // the display layer (categorizedFilteredImages) and in the window.SIV mutators,
 // so "Explicit is one flip away" is no longer true once agent-safe mode is on —
 // and the SIV API refuses these regardless of the mode.
-const AGENT_BLOCKED_CATEGORIES = new Set(['Explicit']);
+// Nudity: image-categorizer-tauri's content rating splits it off from Explicit, so
+// without it here those images would become reachable the moment they moved.
+const AGENT_BLOCKED_CATEGORIES = new Set(['Explicit', 'Nudity']);
 function isAgentBlocked(name) {
   return AGENT_BLOCKED_CATEGORIES.has(name);
 }

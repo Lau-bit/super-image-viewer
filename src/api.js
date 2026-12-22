@@ -77,5 +77,8 @@ window.viewerAPI = {
     naturalH: naturalHeight,
   }),
   getAssignedImagePath: () => invoke('get_assigned_image_path'),
+  // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
+  viewLogShow: () => invoke('view_log_show').catch(() => {}),
+  viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
   revealInFolder: (path) => opener.revealItemInDir(path),
 };

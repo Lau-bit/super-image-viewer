@@ -18,6 +18,7 @@ const statusEl = document.getElementById('status');
 let currentPath = null;
 let keepVisiblePinned = false;
 let windowLabel = null;
+let zoomLogged = false;
 
 // --- Zoom & pan state ---------------------------------------------------
 // The <img> fills the window; we transform it (origin 0,0) to zoom/pan.
@@ -75,6 +76,7 @@ async function init() {
     // CORS mode so the canvas used for copy-to-clipboard isn't tainted —
     // the asset: protocol is a different origin from the page itself.
     img.crossOrigin = 'anonymous';
+    img.addEventListener('load', () => window.viewerAPI.viewLogShow(), { once: true });
     img.src = window.viewerAPI.getFileUrl(currentPath);
     await initFavorites();
   } catch (error) {
@@ -323,6 +325,10 @@ img.addEventListener('pointercancel', endPan);
 img.addEventListener('wheel', (e) => {
   e.preventDefault();
   zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.1 : 1 / 1.1);
+  if (e.deltaY < 0 && !zoomLogged) {
+    zoomLogged = true;
+    window.viewerAPI.viewLogZoomed();
+  }
 }, { passive: false });
 
 btnClose.addEventListener('click', closeWindow);

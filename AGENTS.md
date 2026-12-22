@@ -25,6 +25,8 @@ Window labels matter:
 
 Startup folders and auto-slideshow apply only to the first and second windows. Third-plus windows should open empty.
 
+`src-tauri/src/view_log.rs` records how long an enlarged image is visible (`%USERPROFILE%\media-views`), never the grid. It is the same file in every viewer project; set `MEDIA_VIEW_LOG_DIR` in tests.
+
 ## Checks
 
 Before publishing changes, run:

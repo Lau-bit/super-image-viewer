@@ -1,14 +1,19 @@
+mod sidecar_lock;
+mod view_log;
+
+use sidecar_lock::SidecarLock;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     fs::File,
     hash::{Hash, Hasher},
-    io::Read as IoRead,
+    io::{Read as IoRead, Write as IoWrite},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, OnceLock,
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -312,6 +317,11 @@ impl Default for Settings {
 #[derive(Default)]
 struct AppState {
     window_counter: AtomicUsize,
+    /// Second launches waiting to become windows, and what decides when building one is safe
+    /// (`request_viewer_window`).
+    pending_windows: AtomicUsize,
+    building_window: AtomicBool,
+    ready_for_windows: AtomicBool,
     image_window_counter: AtomicUsize,
     /// Floating image window label -> source file path.
     image_paths: Mutex<HashMap<String, String>>,
@@ -521,17 +531,78 @@ fn is_safe_hash(hash: &str) -> bool {
     !hash.is_empty() && hash.len() <= 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Rename over a file that others may be reading. Windows refuses while a reader that does not
+/// share deletion (Python, a backup, a virus scanner) has it open, which passes in moments.
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        let result = fs::rename(from, to);
+        attempt += 1;
+        match &result {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 40 => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => return result,
+        }
+    }
+}
+
+/// Replace a file in one step: write beside it, then rename over it. A plain `fs::write`
+/// empties the file first, and a reader in that gap sees a broken one. The categorizer's label
+/// file is 45 MB and its readers treat a broken file as an empty library.
+fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = path.with_file_name(name);
+    let written = File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(data.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|_| replace_file(&temp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
+/// The categorizer's label file, for reading without its lock. A copy of the categorizer that
+/// still saves in place leaves the file broken for some 25 ms, so give a bad read another try.
+fn read_sidecar(path: &Path) -> Result<CategorizerSidecar, String> {
+    let mut attempt = 0;
+    loop {
+        let result = fs::read_to_string(path)
+            .map_err(|_| "Not a categorized folder (no .image-categorizer.json found).".to_string())
+            .and_then(|raw| {
+                serde_json::from_str(&raw)
+                    .map_err(|error| format!("Failed to parse .image-categorizer.json: {error}"))
+            });
+        attempt += 1;
+        if result.is_ok() || attempt == 5 || !path.is_file() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn categorizer_hash_file(path: &Path, size: u64) -> Result<String, String> {
-    let mut file =
+    let file =
         File::open(path).map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
-    let mut buffer = vec![0u8; CATEGORIZER_HASH_SAMPLE_BYTES.min(size as usize).max(1)];
-    let read = file
-        .read(&mut buffer)
+    // Not a single `read`: that may return less than asked for, which would give an unchanged
+    // file another id and cut it off from its labels (as in image-categorizer-tauri).
+    let mut buffer = Vec::with_capacity(CATEGORIZER_HASH_SAMPLE_BYTES.min(size as usize));
+    file.take(CATEGORIZER_HASH_SAMPLE_BYTES as u64)
+        .read_to_end(&mut buffer)
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     size.hash(&mut hasher);
-    buffer[..read].hash(&mut hasher);
+    buffer[..].hash(&mut hasher);
     Ok(format!("{:016x}", hasher.finish()))
 }
 
@@ -579,7 +650,7 @@ fn save_categorized_hashes(
         .unwrap_or_default();
     cache.roots.insert(root.to_string(), entries);
     if let Ok(data) = serde_json::to_string(&cache) {
-        let _ = fs::write(path, data);
+        let _ = write_atomic(&path, &data);
     }
 }
 
@@ -878,7 +949,7 @@ fn exclude_from_geo_sets(app: AppHandle, root: String, paths: Vec<String>) -> Re
 
     let data = serde_json::to_string_pretty(&file)
         .map_err(|error| format!("Failed to serialize geo exclusions: {error}"))?;
-    fs::write(geo_excluded_path(&root), data)
+    write_atomic(&geo_excluded_path(&root), &data)
         .map_err(|error| format!("Failed to save geo exclusions: {error}"))?;
     Ok(file.excluded.len())
 }
@@ -1043,7 +1114,7 @@ fn save_favorites_file(app: &AppHandle, file: &mut FavoritesFile) -> Result<(), 
     }
     let data = serde_json::to_string_pretty(file)
         .map_err(|error| format!("Failed to serialize favorites: {error}"))?;
-    fs::write(path, data).map_err(|error| format!("Failed to save favorites: {error}"))
+    write_atomic(&path, &data).map_err(|error| format!("Failed to save favorites: {error}"))
 }
 
 /// The broadcast after every favorites write. Each window holds its own copy of the store — the
@@ -1479,10 +1550,7 @@ fn scan_categorized_root_blocking(
 ) -> Result<CategorizedRootView, String> {
     let root_path = PathBuf::from(&root);
     let sidecar_path = root_path.join(CATEGORIZER_SIDECAR_FILE_NAME);
-    let sidecar_raw = fs::read_to_string(&sidecar_path)
-        .map_err(|_| "Not a categorized folder (no .image-categorizer.json found).".to_string())?;
-    let sidecar: CategorizerSidecar = serde_json::from_str(&sidecar_raw)
-        .map_err(|error| format!("Failed to parse .image-categorizer.json: {error}"))?;
+    let sidecar = read_sidecar(&sidecar_path)?;
 
     let mut candidates = Vec::new();
     collect_categorized_candidates(&root_path, 0, &mut candidates)?;
@@ -1650,6 +1718,9 @@ fn set_image_category_blocking(root: String, path: String, category: String) -> 
     // together. Every real caller passes a file that lives under the root it names, so this only
     // ever rejects a call that had no business being made.
     require_path_inside(&root, &path)?;
+    // Held across the whole read-modify-write: image-categorizer-tauri saves this same file
+    // after every image it analyzes, and image-viewer-tauri writes it too.
+    let _sidecar_lock = SidecarLock::acquire(Path::new(&root));
     let sidecar_path = PathBuf::from(&root).join(CATEGORIZER_SIDECAR_FILE_NAME);
     let raw = fs::read_to_string(&sidecar_path)
         .map_err(|_| "Not a categorized folder (no .image-categorizer.json found).".to_string())?;
@@ -1715,7 +1786,7 @@ fn set_image_category_blocking(root: String, path: String, category: String) -> 
 
     let data = serde_json::to_string_pretty(&sidecar)
         .map_err(|error| format!("Failed to serialize .image-categorizer.json: {error}"))?;
-    fs::write(&sidecar_path, data)
+    write_atomic(&sidecar_path, &data)
         .map_err(|error| format!("Failed to write .image-categorizer.json: {error}"))
 }
 
@@ -1759,7 +1830,7 @@ fn save_settings_inner(app: &AppHandle, settings: &Settings) -> Result<(), Strin
     }
     let data = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("Failed to serialize settings: {error}"))?;
-    fs::write(path, data).map_err(|error| format!("Failed to save settings: {error}"))
+    write_atomic(&path, &data).map_err(|error| format!("Failed to save settings: {error}"))
 }
 
 fn current_logical_window_state(window: &WebviewWindow) -> Result<WindowState, String> {
@@ -1856,6 +1927,55 @@ fn register_owner_cascade_close(app: &AppHandle, owner_label: &str) {
             }
         });
     }
+}
+
+/// Set once in `setup` and only ever borrowed: cloning or dropping an `AppHandle` off the main
+/// thread races a non-atomic Rc in tao and can kill the app (video-player-tauri, 2026-12-08).
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// A second launch asks for a window. Queue only: this runs inside a window procedure with the
+/// launching process blocked on us, and building a webview there nests a message pump that
+/// takes in the next launch. Three quick launches froze the app for good (2026-12-22). The
+/// short-lived thread is needed because `run_on_main_thread` runs inline when it is called
+/// from the main thread.
+fn request_viewer_window(app: &AppHandle) {
+    app.state::<AppState>()
+        .pending_windows
+        .fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(|| {
+        // Not set yet: `setup` drains the queue itself.
+        if let Some(app) = APP.get() {
+            let _ = app.run_on_main_thread(|| {
+                if let Some(app) = APP.get() {
+                    drain_window_requests(app);
+                }
+            });
+        }
+    });
+}
+
+/// Main thread only, strictly one build at a time: a build pumps messages, so this is
+/// re-entered while one is running and must then leave the work to the outer call.
+fn drain_window_requests(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.ready_for_windows.load(Ordering::SeqCst)
+        || state.building_window.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    while state
+        .pending_windows
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |waiting| waiting.checked_sub(1))
+        .is_ok()
+    {
+        if create_viewer_window(app).is_err() {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }
+    }
+    state.building_window.store(false, Ordering::SeqCst);
 }
 
 fn create_viewer_window(app: &AppHandle) -> Result<(), String> {
@@ -2558,24 +2678,34 @@ fn get_assigned_image_path(window: WebviewWindow, state: tauri::State<AppState>)
         .cloned()
 }
 
+/// A floating viewer's picture has loaded: start timing how long it is visible (view_log.rs).
+/// Only these windows are logged. The grid shows images passively and never calls this.
+#[tauri::command]
+fn view_log_show(window: WebviewWindow, state: tauri::State<AppState>) {
+    let path = state.image_paths.lock().unwrap().get(window.label()).cloned();
+    #[cfg(windows)]
+    if let (Ok(hwnd), Some(path)) = (window.hwnd(), path) {
+        let path = PathBuf::from(path.replace('/', "\\"));
+        view_log::show(window.label(), hwnd.0 as isize, Some(path), "open");
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+#[tauri::command]
+fn view_log_zoomed(window: WebviewWindow) {
+    view_log::zoomed(window.label());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before the builder: a page can call in while windows are still being created.
+    view_log::start("super-image-viewer");
+
     tauri::Builder::default()
         .manage(AppState::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let app = app.clone();
-            let app_for_task = app.clone();
-
-            let _ = app.run_on_main_thread(move || {
-                if create_viewer_window(&app_for_task).is_ok() {
-                    return;
-                }
-
-                if let Some(window) = app_for_task.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            });
+            request_viewer_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -2589,6 +2719,12 @@ pub fn run() {
                 }
             }
             register_owner_cascade_close(app.handle(), "main");
+            // Only now: the main window's own webview is fully built.
+            let _ = APP.set(app.handle().clone());
+            app.state::<AppState>()
+                .ready_for_windows
+                .store(true, Ordering::SeqCst);
+            drain_window_requests(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2620,6 +2756,8 @@ pub fn run() {
             window_close,
             open_image_window,
             get_assigned_image_path,
+            view_log_show,
+            view_log_zoomed,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -2630,10 +2768,11 @@ pub fn run() {
             // an invisible process with no UI that holds a Windows image lock on this
             // exe — which then fails the next build with "failed to remove file /
             // Access is denied (os error 5)". Diagnosed for real in tauri-dev-broker's
-            // GUI on 2026-07-26; this app spawns no long-lived thread today, so this is
-            // insurance against one being added. Safe to exit hard: the only Drop impl
-            // here is a scoped open-claim guard, and settings are written in commands.
+            // GUI on 2026-07-26. Safe to exit hard: the only Drop impl here is a scoped
+            // open-claim guard, settings are written in commands, and the viewing log's
+            // thread holds no runtime handle and is told to finish first.
             if let tauri::RunEvent::Exit = event {
+                view_log::finish();
                 std::process::exit(0);
             }
         });
