@@ -8,8 +8,8 @@ html, body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #111;
-  color: #ddd;
+  background: var(--s-bg, #111);
+  color: var(--s-soft, #ddd);
   font: 13px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   user-select: none;
   -webkit-user-select: none;
@@ -71,8 +71,8 @@ body.favorited #favorite-badge {
   transform: translateX(-50%);
   padding: 5px 12px;
   border-radius: 12px;
-  background: rgba(20, 20, 20, 0.9);
-  color: #eee;
+  background: color-mix(in srgb, var(--s-bg, rgb(20, 20, 20)) 90%, transparent);
+  color: var(--s-text, #eee);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -112,8 +112,8 @@ body.favorited #favorite-badge {
   height: 26px;
   border: 1px solid rgba(255, 255, 255, 0.25);
   border-radius: 4px;
-  background: rgba(20, 20, 20, 0.85);
-  color: #eee;
+  background: color-mix(in srgb, var(--s-bg, rgb(20, 20, 20)) 85%, transparent);
+  color: var(--s-text, #eee);
   font-size: 13px;
   cursor: pointer;
 }
@@ -121,7 +121,7 @@ body.favorited #favorite-badge {
 #close-zone button:hover {
   background: #c42b1c;
   border-color: #c42b1c;
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #btn-drag {
@@ -133,9 +133,9 @@ body.favorited #favorite-badge {
 /* Only close goes red; minimize gets the drag handle's neutral hover. */
 #btn-drag:hover,
 #btn-minimize:hover {
-  background: rgba(40, 40, 40, 0.95);
+  background: color-mix(in srgb, var(--s-raised, rgb(40, 40, 40)) 95%, transparent);
   border-color: rgba(255, 255, 255, 0.45);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #context-menu {
@@ -143,8 +143,8 @@ body.favorited #favorite-badge {
   display: none;
   flex-direction: column;
   min-width: 170px;
-  background: #1a1a1a;
-  border: 1px solid #2a2a2a;
+  background: var(--s-panel, #1a1a1a);
+  border: 1px solid var(--s-line-soft, #2a2a2a);
   border-radius: 6px;
   padding: 4px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
@@ -162,7 +162,7 @@ body.favorited #favorite-badge {
   appearance: none;
   border: none;
   background: transparent;
-  color: #ccc;
+  color: var(--s-soft, #ccc);
   text-align: left;
   font-size: 12px;
   padding: 7px 10px;
@@ -171,8 +171,8 @@ body.favorited #favorite-badge {
 }
 
 #context-menu button:hover {
-  background: #272727;
-  color: #fff;
+  background: var(--s-raised, #272727);
+  color: var(--s-text, #fff);
 }
 
 #context-menu .favorite-item.current {
@@ -193,7 +193,7 @@ body.favorited #favorite-badge {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: #888;
+  color: var(--s-mute, #888);
   padding: 5px 10px 4px;
 }
 
@@ -213,5 +213,5 @@ body.favorited #favorite-badge {
 #context-menu .menu-separator {
   height: 1px;
   margin: 4px 6px;
-  background: #2a2a2a;
+  background: var(--s-raised, #2a2a2a);
 }

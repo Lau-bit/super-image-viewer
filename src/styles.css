@@ -7,18 +7,18 @@
 :root {
   --titlebar-h: 30px;
   --toolbar-h:  45px;   /* one row; renderer.js keeps it at the real height when the bar wraps */
-  --bg:          #111;
-  --titlebar-bg: #1c1c1c;
-  --toolbar-bg:  #181818;
-  --panel-bg:    #1a1a1a;
-  --border:      #2a2a2a;
-  --text:        #ccc;
-  --text-muted:  #666;
-  --accent:      #4a7acc;
-  --mode-current: #f0b429;
-  --btn-hover:   #272727;
-  --btn-active:  #333;
-  --cell-bg:     #0a0a0a;
+  --bg:          var(--s-bg, #111);
+  --titlebar-bg: var(--s-panel2, #1c1c1c);
+  --toolbar-bg:  var(--s-panel, #181818);
+  --panel-bg:    var(--s-panel, #1a1a1a);
+  --border:      var(--s-line, #2a2a2a);
+  --text:        var(--s-soft, #ccc);
+  --text-muted:  var(--s-mute, #666);
+  --accent:      var(--accent-cyan, #4a7acc);
+  --mode-current: var(--accent-amber, #f0b429);
+  --btn-hover:   var(--s-raised, #272727);
+  --btn-active:  var(--s-hover, #333);
+  --cell-bg:     var(--s-sunken, #0a0a0a);
   --lock-border: #ffb02e;
   --favorite:    #ffd166;
   --gap:         2px;
@@ -48,12 +48,12 @@ body {
 #titlebar,
 #toolbar {
   color-scheme: dark;
-  --text:       #f0f0f0;
-  --text-muted: #b8b8b8;
-  --border:     #505050;
-  --accent:     #3a6cc2;
-  --btn-bg:     #2c2c2c;
-  --btn-hover:  #414141;
+  --text:       var(--s-text, #f0f0f0);
+  --text-muted: var(--s-log, #b8b8b8);
+  --border:     var(--s-thumb-hover, #505050);
+  --accent:     var(--accent-cyan, #3a6cc2);
+  --btn-bg:     var(--s-raised, #2c2c2c);
+  --btn-hover:  var(--s-thumb, #414141);
 }
 
 /* ==============================
@@ -121,7 +121,7 @@ body {
 
 #btn-close:hover {
   background: #c42b1c;
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 /* ==============================
@@ -152,7 +152,7 @@ body {
 
 /* A light accent makes Chromium draw the rest of the track dark instead of glaring white. */
 #toolbar input[type="range"] {
-  accent-color: #8fb4f5;
+  accent-color: var(--view-bright, #8fb4f5);
 }
 
 /* ==============================
@@ -250,8 +250,8 @@ body.ui-hidden #startup-loading-overlay {
 #toolbar .toggle-btn.active:not(:disabled),
 #toolbar .zoom-level-btn.active:not(:disabled) {
   background: var(--accent);
-  border-color: #7ea6ea;
-  color: #fff;
+  border-color: var(--view-bright, #7ea6ea);
+  color: var(--lens-ink, #fff);
   font-weight: 600;
 }
 
@@ -315,7 +315,7 @@ body.ui-hidden #startup-loading-overlay {
 #btn-folder.mode-mix,
 #btn-folder.mode-alt,
 #btn-folder.mode-favorites {
-  color: #fff;
+  color: var(--s-text, #fff);
   border-color: var(--accent);
 }
 
@@ -392,18 +392,18 @@ body.ui-hidden #folder-panel {
 .folder-mode-tab.active {
   background: var(--accent) !important;
   border-color: var(--accent) !important;
-  color: #fff !important;
+  color: var(--lens-ink, #fff) !important;
 }
 
 .folder-mode-tab.current-mode {
   background: var(--mode-current) !important;
   border-color: #ffd166 !important;
   color: #111 !important;
-  box-shadow: 0 0 0 2px rgba(240, 180, 41, 0.22);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mode-current) 22%, transparent);
 }
 
 .folder-mode-tab.current-mode.active {
-  box-shadow: 0 0 0 2px rgba(240, 180, 41, 0.32);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mode-current) 32%, transparent);
 }
 
 .folder-panel-group {
@@ -630,7 +630,7 @@ body.ui-hidden #folder-panel {
 
 .set-row.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--lens-ink, #fff);
 }
 
 .set-row-any {
@@ -669,7 +669,7 @@ body.ui-hidden #folder-panel {
 }
 
 .set-row.active .set-row-badge {
-  color: #ffe6a3;
+  color: var(--dest-quiet-bright, #ffe6a3);
 }
 
 /* ==============================
@@ -743,7 +743,7 @@ body.ui-hidden #folder-panel {
 /* Slideshow: the same yellow whether it runs or not, so the control is found at a glance. */
 #toolbar #btn-slideshow:not(.active) {
   color: var(--mode-current);
-  border-color: rgba(240, 180, 41, 0.6);
+  border-color: color-mix(in srgb, var(--mode-current) 60%, transparent);
 }
 
 #toolbar #btn-slideshow:not(.active):hover {
@@ -751,10 +751,10 @@ body.ui-hidden #folder-panel {
 }
 
 #toolbar #btn-slideshow.active {
-  background: #f0b429;
+  background: var(--accent-amber, #f0b429);
   border-color: #ffd166;
   color: #111;
-  box-shadow: 0 0 0 2px rgba(240, 180, 41, 0.28);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mode-current) 28%, transparent);
   font-weight: 700;
 }
 
@@ -791,7 +791,7 @@ body.ui-hidden #folder-panel {
   height: 24px;
   line-height: 22px;
   border: 1px solid var(--border);
-  background: #101010;
+  background: var(--s-bg, #101010);
   text-align: center;
   font-size: 13px;
   font-weight: 600;
@@ -1148,7 +1148,7 @@ body.zoom-fill-cover .grid-cell img {
 
 /* Empty slot — intentionally blank, subtle visual cue */
 .grid-cell.empty-slot {
-  background: #0d0d0d;
+  background: var(--s-bg, #0d0d0d);
 }
 
 .grid-cell.empty-slot::after {
@@ -1198,7 +1198,7 @@ body.no-folder #image-grid {
 #btn-open-empty {
   background: var(--accent);
   border: none;
-  color: #fff;
+  color: var(--lens-ink, #fff);
   padding: 7px 18px;
   border-radius: 4px;
   cursor: pointer;
@@ -1206,7 +1206,7 @@ body.no-folder #image-grid {
 }
 
 #btn-open-empty:hover {
-  background: #5a8adc;
+  background: var(--view-bright, #5a8adc);
 }
 
 /* ==============================
@@ -1473,7 +1473,7 @@ body.ui-hidden #settings-panel {
 #favorites-list .favorites-row.current .favorites-row-select {
   background: var(--btn-active);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 .favorites-row-name {
@@ -1489,7 +1489,7 @@ body.ui-hidden #settings-panel {
 }
 
 .favorites-row.current .favorites-row-count {
-  color: #dbe6ff;
+  color: var(--view-quiet-bright, #dbe6ff);
 }
 
 #favorites-list .favorites-row-action {
@@ -1644,7 +1644,7 @@ body.ui-hidden #settings-panel {
 
 .context-menu button:hover:not(:disabled) {
   background: var(--btn-hover);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 .context-menu button:disabled {
@@ -1720,7 +1720,7 @@ body.ui-hidden #settings-panel {
 
 .slideshow-timer-row button:hover:not(:disabled) {
   background: var(--btn-active);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 .slideshow-timer-row button:disabled {
@@ -1764,7 +1764,7 @@ body.ui-hidden #settings-panel {
 
 .slideshow-timer-presets button:hover {
   background: var(--btn-hover);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 .slideshow-timer-presets button.current {
@@ -1780,8 +1780,8 @@ body.ui-hidden #settings-panel {
   bottom: 20px;
   left: 50%;
   transform: translateX(-50%);
-  background: #333;
-  color: #fff;
+  background: var(--s-hover, #333);
+  color: var(--s-text, #fff);
   padding: 5px 13px;
   border-radius: 4px;
   font-size: 11px;

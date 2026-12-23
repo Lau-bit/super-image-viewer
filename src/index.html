@@ -9,7 +9,12 @@
              script-src 'self';
              img-src 'self' data: asset: http://asset.localhost blob:;">
   <title>Super Image Viewer</title>
+  <!-- Before the first paint; see themes.js. -->
+  <script src="themes.js" data-prefix="superviewer"
+    data-original="#111111 #1a1a1a #272727 #2a2a2a #cccccc #8a8a8a"
+    data-original-colours="#4a7acc #f0b429 #ffd166 #8fb4f5 #cccccc"></script>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="themes.css">
 </head>
 <body class="no-folder app-starting">
 
@@ -258,6 +263,10 @@
   <!-- Settings panel -->
   <div id="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title" aria-hidden="true">
     <div class="settings-title" id="settings-title">Settings</div>
+    <details class="style-section">
+      <summary>Style</summary>
+      <div id="style-picker"></div>
+    </details>
 
     <div class="settings-section-title">Window</div>
     <button type="button" class="settings-btn" id="setting-save-first-window">Save as 1st window default</button>

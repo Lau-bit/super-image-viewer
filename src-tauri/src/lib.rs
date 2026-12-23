@@ -1,3 +1,4 @@
+mod shared_style;
 mod autocrop;
 mod sidecar_lock;
 mod sitting;
@@ -2925,7 +2926,9 @@ pub fn run() {
             autocrop::watch_for_sittings();
             Ok(())
         })
+        .plugin(shared_style::init())
         .invoke_handler(tauri::generate_handler![
+            shared_style::shared_style_pick,
             list_multi_folder_images,
             scan_categorized_root,
             refresh_categorized_labels,
