@@ -1,0 +1,18 @@
+This is a screenshot. It shows one main picture (a photo, a video frame, a game, a map or a 3D scene), usually with user interface of a browser, an app or the operating system around it or on top of it. The user interface will be cropped away, so its boxes must be complete and tight.
+
+List the items in "items". Each has "kind", "what" (2 to 4 words) and "box". Merge things that touch each other into one item: a title bar with its buttons is ONE item, a tab strip with the address bar under it is ONE item.
+
+kind is one of:
+- "window": title bar, browser tabs, address bar, toolbar, taskbar: strips along an edge of the screenshot
+- "panel": sidebar, side panel, menu, dialog, another window over the picture, or page content above, below or beside the picture (video title, channel row, comments, page header)
+- "controls": the player's own progress bar and buttons (play, volume, time, fullscreen)
+- "widget": a small thing an app or website draws over the picture: button, search box, mini-map, compass, zoom buttons, map logo and attribution ("Google Maps"), picture-in-picture
+- "footage": text or graphics that belong to the picture itself: channel watermark, subtitles, burned-in date, speedometer, place name, a game's own HUD. These are kept.
+
+Do not list objects inside the scene such as road signs, billboards or screens that were filmed. Do not list empty black bars.
+
+"box" is [left, top, right, bottom] on a 0-1000 scale: 0,0 is the top left corner of the screenshot, 1000,1000 the bottom right.
+"picture" is the box of the main picture alone, without user interface and without empty bars beside it.
+"has_picture" is false when there is no main picture, only user interface: a settings page, a document, a list, a chat, an empty browser tab.
+
+Answer with compact JSON on one line. If there is nothing to list, "items" is [].

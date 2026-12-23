@@ -27,6 +27,8 @@ Startup folders and auto-slideshow apply only to the first and second windows. T
 
 `src-tauri/src/view_log.rs` records how long an enlarged image is visible (`%USERPROFILE%\media-views`), never the grid. It is the same file in every viewer project; set `MEDIA_VIEW_LOG_DIR` in tests.
 
+Auto-crop never edits an image: the cut is CSS `object-view-box`, and only the grid applies it; the floating viewer always shows the whole image. Grid geometry must ask `shownSize(img)`, never `naturalWidth`, or it is wrong for every cropped tile. `autocrop.rs` and `sitting.rs` are the only network code and may only talk to this machine. Browsing must never load the model; only a sitting or the Pre-cut button may. After changing the prompt or `ui_boxes.rs` enough that old results are wrong, raise `CACHE_VERSION`.
+
 ## Checks
 
 Before publishing changes, run:

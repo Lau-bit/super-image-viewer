@@ -6,7 +6,7 @@
 
 :root {
   --titlebar-h: 30px;
-  --toolbar-h:  40px;
+  --toolbar-h:  45px;   /* one row; renderer.js keeps it at the real height when the bar wraps */
   --bg:          #111;
   --titlebar-bg: #1c1c1c;
   --toolbar-bg:  #181818;
@@ -43,6 +43,19 @@ body {
   flex-direction: column;
 }
 
+/* The top bars are read at a glance, over whatever the grid is showing, so they are brighter than
+   the panels: every text here is at least 7:1 on its background, white on the "on" blue 5:1. */
+#titlebar,
+#toolbar {
+  color-scheme: dark;
+  --text:       #f0f0f0;
+  --text-muted: #b8b8b8;
+  --border:     #505050;
+  --accent:     #3a6cc2;
+  --btn-bg:     #2c2c2c;
+  --btn-hover:  #414141;
+}
+
 /* ==============================
    Title bar
    ============================== */
@@ -51,7 +64,6 @@ body {
   background: var(--titlebar-bg);
   display: flex;
   align-items: center;
-  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
@@ -88,11 +100,15 @@ body {
   background: transparent;
   color: var(--text);
   cursor: pointer;
-  font-size: 12px;
+  font-size: 14px;
   display: flex;
   align-items: center;
   justify-content: center;
   transition: background 0.1s;
+}
+
+#titlebar-controls #btn-settings {
+  font-size: 17px;
 }
 
 #titlebar-controls button:hover {
@@ -112,20 +128,31 @@ body {
    Toolbar
    ============================== */
 #toolbar {
-  height: var(--toolbar-h);
+  min-height: 45px;
   background: var(--toolbar-bg);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  padding: 0 6px;
-  gap: 5px;
+  padding: 4px 6px;
+  gap: 4px 10px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-#toolbar::-webkit-scrollbar {
-  display: none;
+/* A second row beats controls nobody can see. In a very narrow window it would take four or five,
+   so there the bar stays one row and scrolls, and shows that it does. */
+@media (max-width: 619px) {
+  #toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+  }
+}
+
+/* A light accent makes Chromium draw the rest of the track dark instead of glaring white. */
+#toolbar input[type="range"] {
+  accent-color: #8fb4f5;
 }
 
 /* ==============================
@@ -195,13 +222,14 @@ body.ui-hidden #startup-loading-overlay {
 
 /* Base toolbar button */
 #toolbar button {
-  background: transparent;
+  background: var(--btn-bg);
   border: 1px solid var(--border);
   color: var(--text);
   cursor: pointer;
   padding: 3px 8px;
   border-radius: 4px;
-  font-size: 11px;
+  font-family: inherit;
+  font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
   transition: background 0.1s, opacity 0.15s;
@@ -213,8 +241,54 @@ body.ui-hidden #startup-loading-overlay {
 }
 
 #toolbar button:disabled {
-  opacity: 0.3;
+  opacity: 0.45;
   cursor: default;
+}
+
+/* What is on. With the id, or `#toolbar button` outranks it and nothing ever looks on. */
+#toolbar .mode-btn.active:not(:disabled),
+#toolbar .toggle-btn.active:not(:disabled),
+#toolbar .zoom-level-btn.active:not(:disabled) {
+  background: var(--accent);
+  border-color: #7ea6ea;
+  color: #fff;
+  font-weight: 600;
+}
+
+/* Buttons and fields that belong together are drawn as one strip. */
+.stepper-control > button,
+.stepper-control > span:not(.stepper-label),
+#mode-buttons > button,
+#zoom-fill-controls > button,
+#nav-buttons > button {
+  margin-left: -1px;
+}
+
+#toolbar .stepper-control > button:not(:last-child),
+#toolbar :is(#mode-buttons, #zoom-fill-controls, #nav-buttons) > button {
+  border-radius: 0;
+}
+
+#toolbar :is(#mode-buttons, #zoom-fill-controls, #nav-buttons) > button:first-child {
+  border-radius: 4px 0 0 4px;
+}
+
+#toolbar :is(#mode-buttons, #nav-buttons) > button:last-child,
+#toolbar #btn-zoom-level-3 {
+  border-radius: 0 4px 4px 0;
+}
+
+#toolbar .stepper-control > .stepper-label + button {
+  border-radius: 4px 0 0 4px;
+}
+
+#toolbar .stepper-control > button:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+/* The strip's borders overlap; the one that is on shows all of its own. */
+#toolbar :is(#mode-buttons, #zoom-fill-controls) > button.active {
+  position: relative;
 }
 
 #btn-folder {
@@ -246,6 +320,7 @@ body.ui-hidden #startup-loading-overlay {
 }
 
 #folder-panel {
+  --btn-bg: transparent;
   display: none;
   position: fixed;
   top: calc(var(--titlebar-h) + var(--toolbar-h) - 1px);
@@ -665,35 +740,17 @@ body.ui-hidden #folder-panel {
   flex-shrink: 0;
 }
 
-/* Mode buttons */
-.mode-btn.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-
-/* Slideshow toggle */
-.toggle-btn.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-
-/* The play glyph carries the same yellow as the ON pill, so the control reads as
-   "slideshow" at a glance in either state. Two ids because `#toolbar button`
-   (0,1,0,1) outranks a lone `#btn-slideshow` (0,1,0,0) and would win the colour
-   back; `:not(.active)` keeps it clear of the ON rule below, which two ids would
-   otherwise outrank and leave the pill with yellow-on-yellow text. */
+/* Slideshow: the same yellow whether it runs or not, so the control is found at a glance. */
 #toolbar #btn-slideshow:not(.active) {
   color: var(--mode-current);
-  border-color: rgba(240, 180, 41, 0.34);
-}
-
-#toolbar #btn-slideshow:not(.active):hover {
   border-color: rgba(240, 180, 41, 0.6);
 }
 
-#btn-slideshow.active {
+#toolbar #btn-slideshow:not(.active):hover {
+  border-color: var(--mode-current);
+}
+
+#toolbar #btn-slideshow.active {
   background: #f0b429;
   border-color: #ffd166;
   color: #111;
@@ -715,28 +772,31 @@ body.ui-hidden #folder-panel {
 .stepper-control {
   display: flex;
   align-items: center;
-  gap: 2px;
   flex-shrink: 0;
 }
 
 .stepper-control button {
-  width: 20px !important;
-  height: 22px !important;
+  width: 22px !important;
+  height: 24px !important;
   padding: 0 !important;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px !important;
+  font-size: 15px !important;
   line-height: 1;
 }
 
 .stepper-control span:not(.stepper-label) {
-  min-width: 20px;
+  min-width: 26px;
+  height: 24px;
+  line-height: 22px;
+  border: 1px solid var(--border);
+  background: #101010;
   text-align: center;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
-  cursor: pointer;
+  cursor: text;
 }
 
 .inline-edit {
@@ -759,32 +819,31 @@ body.ui-hidden #folder-panel {
 }
 
 .stepper-label {
-  font-size: 13px;
+  font-size: 11px;
   color: var(--text-muted);
-  margin-right: 1px;
+  margin-right: 5px;
 }
 
 #mode-buttons {
   display: flex;
-  gap: 2px;
   flex-shrink: 0;
 }
 
 #zoom-fill-controls {
   display: flex;
   align-items: center;
-  gap: 2px;
   flex-shrink: 0;
 }
 
-#zoom-fill-controls button {
-  min-width: 24px;
-  height: 22px;
-  padding: 0 6px;
+#toolbar > button,
+#toolbar > div:not(#folder-wrapper, .stepper-control) > button,
+#toolbar #btn-folder {
+  height: 24px;
+  padding: 0 var(--btn-pad, 7px);
 }
 
 #zoom-fill-slider {
-  width: 150px;
+  width: 92px;
   height: 22px;
   margin: 0 3px;
   accent-color: var(--accent);
@@ -799,24 +858,8 @@ body.ui-hidden #folder-panel {
   flex-shrink: 0;
 }
 
-#merge-controls button {
-  min-width: 24px;
-  height: 22px;
-  padding: 0 6px;
-}
-
-/* Id-scoped so it can beat `#toolbar button { background: transparent }`, which outweighs the
-   plain `.toggle-btn.active` rule on specificity — that is why no toolbar toggle currently shows
-   an "on" fill. Kept to this control rather than fixed globally: merging changes what the whole
-   grid looks like, so "is it on?" has to be answerable at a glance. */
-#merge-controls #btn-merge.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-
 #merge-ratio-slider {
-  width: 84px;
+  width: 64px;
   height: 22px;
   margin: 0 3px;
   accent-color: var(--accent);
@@ -827,7 +870,7 @@ body.ui-hidden #folder-panel {
 }
 
 .merge-ratio-value {
-  min-width: 52px;
+  min-width: 26px;
   color: var(--text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -871,15 +914,9 @@ body.ui-hidden #folder-panel {
   padding: 3px 0 0;
 }
 
-.zoom-level-btn.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-
 #zoom-bias-control {
   display: grid;
-  grid-template-columns: 18px 20px 18px;
+  grid-template-columns: 18px 24px 18px;
   align-items: center;
   gap: 1px;
   margin-left: 2px;
@@ -888,18 +925,23 @@ body.ui-hidden #folder-panel {
 #zoom-bias-control button {
   width: 18px !important;
   min-width: 18px;
-  height: 12px;
+  height: 13px;
   padding: 0 !important;
-  font-size: 8px;
+  font-size: 10px;
   line-height: 1;
+  border-radius: 3px;
+}
+
+/* Beside the number there is room for more. */
+#zoom-bias-control > button {
+  height: 22px;
 }
 
 .zoom-bias-middle {
   display: grid;
-  grid-template-rows: 12px 10px 12px;
+  grid-template-rows: 13px 10px 13px;
   align-items: center;
   justify-items: center;
-  gap: 1px;
 }
 
 #zoom-bias-display {
@@ -910,7 +952,7 @@ body.ui-hidden #folder-panel {
   justify-content: center;
   gap: 1px;
   color: var(--text-muted);
-  font-size: 8px;
+  font-size: 10px;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   cursor: pointer;
@@ -922,8 +964,34 @@ body.ui-hidden #folder-panel {
 
 #nav-buttons {
   display: flex;
-  gap: 2px;
   flex-shrink: 0;
+}
+
+#toolbar .btn-glyph {
+  font-size: 14px;
+  line-height: 1;
+  vertical-align: -1px;
+}
+
+/* When the row gets tight, spare words and space go first. */
+@media (max-width: 1359px) {
+  #toolbar {
+    --btn-pad: 5px;
+    column-gap: 6px;
+  }
+
+  #toolbar .btn-word,
+  #folder-name {
+    display: none;
+  }
+
+  #zoom-fill-slider {
+    width: 72px;
+  }
+
+  #merge-ratio-slider {
+    width: 56px;
+  }
 }
 
 /* ==============================
@@ -1259,6 +1327,23 @@ body.ui-hidden #settings-panel {
   flex: 1;
   accent-color: var(--accent);
   min-width: 0;
+}
+
+.settings-option input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  background: var(--btn-hover);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+/* Says why nothing is being cropped, so it wraps rather than losing its end. */
+#setting-auto-crop-status {
+  white-space: normal;
+  line-height: 1.35;
 }
 
 .settings-option input[type="number"] {
@@ -1888,4 +1973,14 @@ body.no-focus-indicators .grid-cell:focus-within {
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+
+  /* A toast's animation is also its time on screen: it is removed when the animation ends. So it
+     keeps its two seconds here, held still instead of sliding and fading. */
+  .toast {
+    animation: toast-hold 2s linear !important;
+  }
+}
+
+@keyframes toast-hold {
+  from, to { opacity: 1; }
 }

@@ -167,6 +167,7 @@
 
     <!-- Image count -->
     <div class="stepper-control" role="group" aria-label="Images per set (4 to 99)">
+      <span class="stepper-label" aria-hidden="true">Images</span>
       <button id="btn-count-dec" aria-label="Fewer images per set">&#x2212;</button>
       <span id="count-display">9</span>
       <button id="btn-count-inc" aria-label="More images per set">+</button>
@@ -174,7 +175,7 @@
 
     <!-- Empty slots -->
     <div class="stepper-control" role="group" aria-label="Empty slots for breathing room">
-      <span class="stepper-label" aria-hidden="true">&#x25A2;</span>
+      <span class="stepper-label" aria-hidden="true">Empty</span>
       <button id="btn-empty-dec" aria-label="Fewer empty slots">&#x2212;</button>
       <span id="empty-display">0</span>
       <button id="btn-empty-inc" aria-label="More empty slots">+</button>
@@ -188,7 +189,7 @@
       <button id="btn-merge" class="toggle-btn" aria-label="Merged cells are off — merge cells to show fewer, larger images per set" aria-pressed="false">Merge</button>
       <input id="merge-ratio-slider" type="range" min="0" max="100" step="5" value="50"
              aria-label="Merged cell propensity" disabled>
-      <span id="merge-ratio-value" class="merge-ratio-value">50%</span>
+      <span class="merge-ratio-value"><span id="merge-ratio-value">50%</span><span class="btn-word" id="merge-ratio-unit" hidden> images</span></span>
     </div>
 
     <!-- Display mode -->
@@ -215,19 +216,22 @@
       </div>
     </div>
 
+    <!-- Auto-crop: browser and app UI cut off the images shown -->
+    <button id="btn-auto-crop" class="toggle-btn" aria-label="Crop browser and app UI out of images" aria-pressed="true">Crop UI</button>
+
     <!-- Slideshow -->
-    <button id="btn-slideshow" class="toggle-btn" aria-label="Slideshow — auto-advance sets" aria-pressed="false">&#x23F5;</button>
+    <button id="btn-slideshow" class="toggle-btn" aria-label="Slideshow — auto-advance sets" aria-pressed="false">Slideshow off</button>
 
     <!-- Shuffle current set -->
-    <button id="btn-shuffle" aria-label="Shuffle current set">&#x21C4;</button>
+    <button id="btn-shuffle" aria-label="Shuffle current set"><span class="btn-glyph">&#x21C4;</span><span class="btn-word"> Shuffle</span></button>
 
     <!-- New random set -->
-    <button id="btn-refresh" aria-label="New set">&#x21BA;</button>
+    <button id="btn-refresh" aria-label="New set"><span class="btn-glyph">&#x21BA;</span><span class="btn-word"> New set</span></button>
 
     <!-- History navigation -->
     <div id="nav-buttons" role="group" aria-label="Set history">
-      <button id="btn-nav-prev" aria-label="Previous set" disabled>&#x25C4;</button>
-      <button id="btn-nav-next" aria-label="Next set">&#x25BA;</button>
+      <button id="btn-nav-prev" aria-label="Previous set" disabled><span class="btn-glyph">&#x25C0;&#xFE0E;</span></button>
+      <button id="btn-nav-next" aria-label="Next set"><span class="btn-glyph">&#x25B6;&#xFE0E;</span></button>
     </div>
   </div>
 
@@ -277,6 +281,24 @@
       <input type="range" id="setting-count-slider" min="4" max="99" step="1" value="9">
       <span id="setting-count-value" class="settings-value">9</span>
     </label>
+
+    <div class="settings-section-title">Auto-crop</div>
+    <label class="settings-option">
+      <input type="checkbox" id="setting-auto-crop" checked>
+      <span>Crop out browser and app UI in the grid</span>
+    </label>
+    <label class="settings-option">
+      <input type="checkbox" id="setting-auto-crop-prefer" checked>
+      <span>Prefer images without UI in random sets</span>
+    </label>
+    <div id="setting-auto-crop-ready" class="settings-source-summary"></div>
+    <label class="settings-option">
+      <span class="settings-label">Model</span>
+      <input type="text" id="setting-auto-crop-model" spellcheck="false" autocomplete="off"
+             placeholder="LM Studio model">
+    </label>
+    <button type="button" class="settings-btn" id="setting-auto-crop-precut">Pre-cut current source</button>
+    <div id="setting-auto-crop-status" class="settings-source-summary"></div>
 
     <div class="settings-section-title">Categorized</div>
     <label class="settings-option">
@@ -346,6 +368,7 @@
           <div class="shortcut-row"><kbd>A</kbd><span>Alt &#8596; Categorized</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>F</kbd><span>Favorites &#8596; last mode</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>M</kbd><span>Merged cells on / off</span></div>
+          <div class="shortcut-row"><kbd>U</kbd><span>Crop UI out of grid images on / off</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>Q</kbd><span>Show / hide the UI</span></div>
           <div class="shortcut-row"><kbd>?</kbd><span>This list</span></div>
           <div class="shortcut-row"><kbd>Esc</kbd><span>Close menu / panel</span></div>
@@ -375,6 +398,7 @@
   </div>
 
   <script src="api.js"></script>
+  <script src="autocrop.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

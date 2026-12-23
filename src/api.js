@@ -23,6 +23,9 @@ window.viewerAPI = {
 
   listMultiFolderImages: (folders) => invoke('list_multi_folder_images', { folders }),
   scanCategorizedRoot: (root, scanId) => invoke('scan_categorized_root', { root, scanId }),
+  // Labels changed on disk since this window's last scan or refresh; null when there is nothing new.
+  refreshCategorizedLabels: (root, everything = false) =>
+    invoke('refresh_categorized_labels', { root, everything }),
   getCategorizedOcr: (root, paths) => invoke('get_categorized_ocr', { root, paths }),
   // Curated sets written beside the library by image-categorizer's geo layer, with member hashes
   // already resolved to paths.
@@ -58,6 +61,19 @@ window.viewerAPI = {
   setWindowSquareCorners: (square) => invoke('set_window_square_corners', { square }),
   // Bars hidden (Shift+Q): stop Windows' invisible caption buttons answering at the top-right.
   setWindowChromeHidden: (hidden) => invoke('set_window_chrome_hidden', { hidden }),
+
+  // Auto-crop (src-tauri/src/autocrop.rs): where the browser and app UI is on each image.
+  // Unknown images are looked at by the local vision model, but only while a run is going.
+  autocropGet: (paths, { nextBoard = false } = {}) =>
+    invoke('autocrop_get', { paths, detect: true, nextBoard }),
+  // Paths of the images known to show without UI.
+  autocropReady: () => invoke('autocrop_ready'),
+  // With `minutes` it is a sitting, which ends by itself.
+  autocropPrecut: (paths, minutes = null) => invoke('autocrop_precut', { paths, minutes }),
+  onAutocropSitting: (callback) => listen('autocrop-sitting', event => callback(event.payload)),
+  autocropStop: () => invoke('autocrop_stop'),
+  onAutocropResult: (callback) => listen('autocrop-result', event => callback(event.payload)),
+  onAutocropStatus: (callback) => listen('autocrop-status', event => callback(event.payload)),
 
   getFileUrl: (filePath) => convertFileSrc(filePath),
 

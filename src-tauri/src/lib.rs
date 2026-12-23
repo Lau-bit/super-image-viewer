@@ -1,4 +1,7 @@
+mod autocrop;
 mod sidecar_lock;
+mod sitting;
+mod ui_boxes;
 mod view_log;
 
 use sidecar_lock::SidecarLock;
@@ -52,6 +55,7 @@ const DWMWCP_DONOTROUND: u32 = 1;
 // for them, and Chromium has no TIFF decoder — so they were permanently blank
 // tiles that kept getting re-drawn. A format the viewer cannot show does not
 // belong in the pool.
+const LABEL_REREAD_MIN_GAP: Duration = Duration::from_secs(15);
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "ico", "avif"];
 /// How far below a chosen folder the plain-folder scan walks. Deeper than the
 /// categorized scan's cap of 4 on purpose: that one hashes every file it finds,
@@ -215,6 +219,16 @@ struct Settings {
     instant_filter_categorized: bool,
     #[serde(default = "default_focus_indicators")]
     focus_indicators: bool,
+    /// Cut browser and app UI off the images shown (autocrop.rs). Off = images exactly as they are.
+    #[serde(default = "default_auto_crop_ui")]
+    auto_crop_ui: bool,
+    /// Random sets lean towards images already known to show without UI.
+    #[serde(default = "default_auto_crop_ui")]
+    auto_crop_prefer_ready: bool,
+    /// The LM Studio vision model that finds the UI. Empty in source on purpose: the model is this
+    /// machine's choice, not the app's.
+    #[serde(default)]
+    auto_crop_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window: Option<WindowState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,6 +262,10 @@ fn default_instant_filter_categorized() -> bool {
 }
 
 fn default_focus_indicators() -> bool {
+    true
+}
+
+fn default_auto_crop_ui() -> bool {
     true
 }
 
@@ -307,6 +325,9 @@ impl Default for Settings {
             auto_hide_ui_on_startup: false,
             instant_filter_categorized: true,
             focus_indicators: true,
+            auto_crop_ui: true,
+            auto_crop_prefer_ready: true,
+            auto_crop_model: String::new(),
             window: None,
             first_window: None,
             secondary_window: None,
@@ -341,6 +362,20 @@ struct AppState {
     /// file's mtime so a rewrite by another window (or the categorizer) is
     /// picked up without any invalidation call.
     categorized_hash_memo: Mutex<Option<(String, u64, HashMap<String, CategorizedHashEntry>)>>,
+    /// Window label -> the labels that window was last given, so a later look at the label file
+    /// can answer with only what changed (`refresh_categorized_labels`).
+    label_snapshots: Mutex<HashMap<String, LabelSnapshot>>,
+}
+
+/// Modified time and size of the categorizer's label file: enough to tell that it was rewritten.
+type SidecarStamp = (u64, u64);
+
+struct LabelSnapshot {
+    root: String,
+    stamp: SidecarStamp,
+    read_at: Instant,
+    /// Image path -> category.
+    labels: HashMap<String, String>,
 }
 
 /// Releases an `opening_images` claim on drop, so an early return, an error, or
@@ -380,6 +415,19 @@ struct CategorizedImageView {
     modified: u64,
 }
 
+/// What changed in the label file since a window last looked.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CategorizedLabelChanges {
+    root: String,
+    /// Every category in the file, in its order. Counts are the caller's to work out.
+    categories: Vec<String>,
+    /// Images with a new label, and images that had none before.
+    changed: Vec<CategorizedImageView>,
+    /// Paths whose label is gone.
+    unlabelled: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CategorizedRootView {
@@ -393,6 +441,9 @@ struct CategorizedRootView {
 struct CategorizerImageRecord {
     #[serde(default)]
     category: Option<String>,
+    /// Relative to the root, with forward slashes.
+    #[serde(default)]
+    last_known_path: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -590,6 +641,106 @@ fn read_sidecar(path: &Path) -> Result<CategorizerSidecar, String> {
     }
 }
 
+fn sidecar_stamp(path: &Path) -> Option<SidecarStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((modified_ms(path), metadata.len()))
+}
+
+/// Compare the label file with what a window was last given. `known` is every hashed file of the
+/// root as (path, hash, modified). An image captured since the scan is in no hash cache yet, so
+/// those are found through the path the categorizer recorded for them.
+fn diff_labels(
+    root: &Path,
+    sidecar: &CategorizerSidecar,
+    known: &[(String, String, u64)],
+    before: &HashMap<String, String>,
+) -> (Vec<CategorizedImageView>, Vec<String>) {
+    let mut changed = Vec::new();
+    let mut unlabelled = Vec::new();
+    let mut known_hashes: HashSet<&str> = HashSet::with_capacity(known.len());
+    let mut compare = |path: String, modified: u64, label: Option<&String>| match label {
+        Some(category) if before.get(&path) != Some(category) => changed.push(CategorizedImageView {
+            path,
+            category: category.clone(),
+            modified,
+        }),
+        None if before.contains_key(&path) => unlabelled.push(path),
+        _ => {}
+    };
+    for (path, hash, modified) in known {
+        known_hashes.insert(hash);
+        let label = sidecar.images.get(hash).and_then(|record| record.category.as_ref());
+        compare(path.clone(), *modified, label);
+    }
+    for (hash, record) in &sidecar.images {
+        if known_hashes.contains(hash.as_str()) || record.last_known_path.is_empty() {
+            continue;
+        }
+        let relative = PathBuf::from(record.last_known_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        // The file is written by another program; a record must not reach outside its library.
+        if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+            continue;
+        }
+        let path = root.join(relative);
+        if is_image_path(&path) && path.is_file() {
+            let modified = modified_ms(&path);
+            compare(path.to_string_lossy().to_string(), modified, record.category.as_ref());
+        }
+    }
+    (changed, unlabelled)
+}
+
+/// `None` = nothing new, or too soon after the last read: while the categorizer is analyzing it
+/// saves this 45 MB file every few seconds.
+fn refresh_categorized_labels_blocking(
+    app: AppHandle,
+    window_label: String,
+    root: String,
+    everything: bool,
+) -> Result<Option<CategorizedLabelChanges>, String> {
+    let root_path = PathBuf::from(&root);
+    let sidecar_path = root_path.join(CATEGORIZER_SIDECAR_FILE_NAME);
+    let Some(stamp) = sidecar_stamp(&sidecar_path) else {
+        return Ok(None);
+    };
+    let state = app.state::<AppState>();
+    let before = {
+        let mut snapshots = state.label_snapshots.lock().map_err(|error| error.to_string())?;
+        match snapshots.get_mut(&window_label).filter(|snapshot| snapshot.root == root) {
+            Some(snapshot) if !everything => {
+                if snapshot.stamp == stamp || snapshot.read_at.elapsed() < LABEL_REREAD_MIN_GAP {
+                    return Ok(None);
+                }
+                snapshot.read_at = Instant::now();
+                snapshot.labels.clone()
+            }
+            _ => HashMap::new(),
+        }
+    };
+
+    let sidecar = read_sidecar(&sidecar_path)?;
+    let known: Vec<(String, String, u64)> = load_categorized_hashes(&app, &root)
+        .into_iter()
+        .map(|(path, entry)| (path, entry.hash, entry.modified))
+        .collect();
+    let (changed, unlabelled) = diff_labels(&root_path, &sidecar, &known, &before);
+
+    let mut labels = before;
+    for path in &unlabelled {
+        labels.remove(path);
+    }
+    for image in &changed {
+        labels.insert(image.path.clone(), image.category.clone());
+    }
+    if let Ok(mut snapshots) = state.label_snapshots.lock() {
+        snapshots.insert(
+            window_label,
+            LabelSnapshot { root: root.clone(), stamp, read_at: Instant::now(), labels },
+        );
+    }
+    Ok(Some(CategorizedLabelChanges { root, categories: sidecar.categories, changed, unlabelled }))
+}
+
 fn categorizer_hash_file(path: &Path, size: u64) -> Result<String, String> {
     let file =
         File::open(path).map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
@@ -624,6 +775,20 @@ fn load_categorized_hashes(app: &AppHandle, root: &str) -> HashMap<String, Categ
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|data| serde_json::from_str::<CategorizedHashCache>(&data).ok())
         .and_then(|mut cache| cache.roots.remove(root))
+        .unwrap_or_default()
+}
+
+/// Every path of every scanned root with its content hash, as of the last scan.
+fn categorized_path_hashes(app: &AppHandle) -> HashMap<String, String> {
+    let state = app.state::<AppState>();
+    let Ok(_guard) = state.categorized_hash_cache_io.lock() else {
+        return HashMap::new();
+    };
+    categorized_hash_cache_path(app)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|data| serde_json::from_str::<CategorizedHashCache>(&data).ok())
+        .map(|cache| cache.roots.into_values().flatten().map(|(path, entry)| (path, entry.hash)).collect())
         .unwrap_or_default()
 }
 
@@ -1550,6 +1715,8 @@ fn scan_categorized_root_blocking(
 ) -> Result<CategorizedRootView, String> {
     let root_path = PathBuf::from(&root);
     let sidecar_path = root_path.join(CATEGORIZER_SIDECAR_FILE_NAME);
+    // Taken before the read: a save landing in between is then seen as a change, not missed.
+    let stamp = sidecar_stamp(&sidecar_path).unwrap_or_default();
     let sidecar = read_sidecar(&sidecar_path)?;
 
     let mut candidates = Vec::new();
@@ -1674,6 +1841,13 @@ fn scan_categorized_root_blocking(
 
     save_categorized_hashes(&app, &root, fresh_hashes);
     let categories = build_categorized_categories(&sidecar, &category_counts);
+    if let Ok(mut snapshots) = app.state::<AppState>().label_snapshots.lock() {
+        let labels = images.iter().map(|image| (image.path.clone(), image.category.clone())).collect();
+        snapshots.insert(
+            window_label.clone(),
+            LabelSnapshot { root: root.clone(), stamp, read_at: Instant::now(), labels },
+        );
+    }
 
     Ok(CategorizedRootView {
         root,
@@ -1912,6 +2086,9 @@ fn register_owner_cascade_close(app: &AppHandle, owner_label: &str) {
                 return;
             }
             let state = app.state::<AppState>();
+            if let Ok(mut snapshots) = state.label_snapshots.lock() {
+                snapshots.remove(&owner_label);
+            }
             let owned: Vec<String> = state
                 .image_owners
                 .lock()
@@ -2109,6 +2286,23 @@ async fn scan_categorized_root(
     .map_err(|error| format!("Categorized folder scan failed: {error}"))?
 }
 
+/// Labels changed on disk since this window's last scan or refresh. `everything` answers with
+/// every label instead, for a window that did not take in the last answer.
+#[tauri::command]
+async fn refresh_categorized_labels(
+    app: AppHandle,
+    window: WebviewWindow,
+    root: String,
+    everything: bool,
+) -> Result<Option<CategorizedLabelChanges>, String> {
+    let window_label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_categorized_labels_blocking(app, window_label, root, everything)
+    })
+    .await
+    .map_err(|error| format!("Label refresh failed: {error}"))?
+}
+
 #[tauri::command]
 async fn set_image_category(root: String, path: String, category: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || set_image_category_blocking(root, path, category))
@@ -2212,6 +2406,9 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     };
     current.auto_hide_ui_on_startup = settings.auto_hide_ui_on_startup;
     current.instant_filter_categorized = settings.instant_filter_categorized;
+    current.auto_crop_ui = settings.auto_crop_ui;
+    current.auto_crop_prefer_ready = settings.auto_crop_prefer_ready;
+    current.auto_crop_model = settings.auto_crop_model.trim().to_string();
     save_settings_inner(&app, &current)
 }
 
@@ -2725,11 +2922,13 @@ pub fn run() {
                 .ready_for_windows
                 .store(true, Ordering::SeqCst);
             drain_window_requests(app.handle());
+            autocrop::watch_for_sittings();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_multi_folder_images,
             scan_categorized_root,
+            refresh_categorized_labels,
             get_categorized_ocr,
             get_categorized_sets,
             exclude_from_geo_sets,
@@ -2758,6 +2957,11 @@ pub fn run() {
             get_assigned_image_path,
             view_log_show,
             view_log_zoomed,
+            autocrop::autocrop_get,
+            autocrop::autocrop_ready,
+            autocrop::autocrop_precut,
+            autocrop::autocrop_stop,
+            autocrop::autocrop_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -2776,4 +2980,51 @@ pub fn run() {
                 std::process::exit(0);
             }
         });
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_reports_only_what_changed() {
+        let root = std::env::temp_dir().join(format!("siv-labels-{}", std::process::id()));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a").join("new.png"), b"x").unwrap();
+        fs::write(root.join("a").join("notes.txt"), b"x").unwrap();
+        let sidecar: CategorizerSidecar = serde_json::from_value(serde_json::json!({
+            "categories": ["Low Text", "Explicit"],
+            "images": {
+                "h-same": { "category": "Low Text", "lastKnownPath": "a/same.png" },
+                "h-moved": { "category": "Explicit", "lastKnownPath": "a/moved.png" },
+                "h-cleared": { "category": null, "lastKnownPath": "a/cleared.png" },
+                "h-new": { "category": "Low Text", "lastKnownPath": "a/new.png" },
+                "h-gone": { "category": "Low Text", "lastKnownPath": "a/deleted.png" },
+                "h-text": { "category": "Low Text", "lastKnownPath": "a/notes.txt" },
+                "h-outside": { "category": "Low Text", "lastKnownPath": "../new.png" },
+            }
+        }))
+        .unwrap();
+        let known: Vec<(String, String, u64)> = ["same", "moved", "cleared"]
+            .iter()
+            .map(|name| (format!("{name}.png"), format!("h-{name}"), 7))
+            .collect();
+        let before = ["same", "moved", "cleared"]
+            .iter()
+            .map(|name| (format!("{name}.png"), "Low Text".to_string()))
+            .collect();
+
+        let (changed, unlabelled) = diff_labels(&root, &sidecar, &known, &before);
+        let _ = fs::remove_dir_all(&root);
+
+        let mut found: Vec<(String, String)> =
+            changed.into_iter().map(|image| (image.path, image.category)).collect();
+        found.sort();
+        let new_path = root.join("a").join("new.png").to_string_lossy().to_string();
+        let mut expected =
+            vec![("moved.png".to_string(), "Explicit".to_string()), (new_path, "Low Text".to_string())];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(unlabelled, vec!["cleared.png".to_string()]);
+    }
 }

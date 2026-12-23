@@ -18,6 +18,14 @@ const MANUAL_ZOOM_MAX = 4;
 const MANUAL_DRAG_THRESHOLD_PX = 4;
 const MANUAL_WHEEL_ZOOM_FACTOR = 0.0015;
 const SLIDESHOW_PRELOAD_LEAD_MS = 1200;
+// With auto-crop on, the next board is prepared this long after a board lands, slideshow or not
+// (see scheduleSlideshowPreload). Long enough that skipping through boards prepares none of them.
+const NEXT_BOARD_PREPARE_MS = 2000;
+// How much of a random set comes from images known to show without UI, while there are any that
+// have not been seen lately. Not all of it: the rest of the library must keep turning up too.
+const READY_IMAGE_SHARE = 0.75;
+// How long a decoded tile waits for its crop to be looked up before it is shown whole.
+const CROP_LOOKUP_WAIT_MS = 150;
 // How many of the next board's images the slideshow warms ahead of the swap.
 // The preload holds a decoded copy of everything it fetches, so an uncapped one
 // means two full boards resident at once — harmless at the usual 16 tiles,
@@ -179,6 +187,8 @@ const state = {
 // Nudity: image-categorizer-tauri's content rating splits it off from Explicit, so
 // without it here those images would become reachable the moment they moved.
 const AGENT_BLOCKED_CATEGORIES = new Set(['Explicit', 'Nudity']);
+// Never on screen unless ticked, whichever mode is dealing the board.
+const TICK_TO_SHOW_CATEGORIES = new Set(['Explicit', 'Nudity', 'Suggestive']);
 function isAgentBlocked(name) {
   return AGENT_BLOCKED_CATEGORIES.has(name);
 }
@@ -268,6 +278,9 @@ const appSettings = {
   autoSlideshowSource: 'folders',
   autoHideUiOnStartup: false,
   instantFilterCategorized: true,
+  autoCropUi: true,
+  autoCropPreferReady: true,
+  autoCropModel: '',
   startupBrowseMode: 'multi',
   startupMultiFolders: [],
   startupMultiFolderFilter: [],
@@ -329,6 +342,7 @@ const countDisplayEl     = document.getElementById('count-display');
 const emptyDisplayEl     = document.getElementById('empty-display');
 const btnFolder          = document.getElementById('btn-folder');
 const btnOpenEmpty       = document.getElementById('btn-open-empty');
+const emptyStateText     = document.querySelector('#empty-state p');
 const btnCountDec        = document.getElementById('btn-count-dec');
 const btnCountInc        = document.getElementById('btn-count-inc');
 const btnEmptyDec        = document.getElementById('btn-empty-dec');
@@ -361,6 +375,13 @@ const settingSquareAppCorners      = document.getElementById('setting-square-app
 const settingFocusIndicators       = document.getElementById('setting-focus-indicators');
 const settingAutoHideUi            = document.getElementById('setting-auto-hide-ui');
 const settingInstantFilter         = document.getElementById('setting-instant-filter');
+const btnAutoCrop                  = document.getElementById('btn-auto-crop');
+const settingAutoCrop              = document.getElementById('setting-auto-crop');
+const settingAutoCropPrefer        = document.getElementById('setting-auto-crop-prefer');
+const settingAutoCropReady         = document.getElementById('setting-auto-crop-ready');
+const settingAutoCropModel         = document.getElementById('setting-auto-crop-model');
+const settingAutoCropPrecut        = document.getElementById('setting-auto-crop-precut');
+const settingAutoCropStatus        = document.getElementById('setting-auto-crop-status');
 const settingFirstAutoOpenSlideshow = document.getElementById('setting-first-auto-open-slideshow');
 const settingSecondaryAutoOpenSlideshow = document.getElementById('setting-secondary-auto-open-slideshow');
 const settingAutoSlideshowSource   = document.getElementById('setting-auto-slideshow-source');
@@ -381,6 +402,12 @@ const slideshowTimerDec     = document.getElementById('slideshow-timer-dec');
 const slideshowTimerInc     = document.getElementById('slideshow-timer-inc');
 const slideshowTimerPresets = document.querySelector('.slideshow-timer-presets');
 let slideshowTimerReturnFocus = null;
+
+// The panels hang from the bottom of the toolbar, which is two rows in a narrow window.
+new ResizeObserver(([entry]) => {
+  const height = entry.target.offsetHeight;
+  if (height) document.documentElement.style.setProperty('--toolbar-h', `${height}px`);
+}).observe(document.getElementById('toolbar'));
 
 // ==============================
 // Grid layout
@@ -570,6 +597,25 @@ function displayedSlotCount() {
 // old behaviour for the case index sampling is bad at (a board nearly as large
 // as the pool, where rejection sampling would spin).
 function pickRandomFrom(images, n, exclude = null) {
+  if (n <= 0 || !images.length) return [];
+  const ready = pickReadyFrom(images, n, exclude);
+  if (!ready.length) return pickEvenlyFrom(images, n, exclude);
+  return [...ready, ...pickEvenlyFrom(images, n - ready.length, new Set([...(exclude || []), ...ready]))];
+}
+
+// The share of a pick that goes to images known to show without UI. Never one that is still in the
+// history: with few of them ready, the same faces would come round every other set.
+function pickReadyFrom(images, n, exclude) {
+  if (!prefersReadyImages() || !readyImages.size) return [];
+  let want = 0;
+  for (let i = 0; i < n; i++) if (Math.random() < READY_IMAGE_SHARE) want++;
+  const seen = new Set(hist.stack.flatMap(entry => entry.slots));
+  const fresh = images.filter(({ path }) =>
+    readyImages.has(path) && !seen.has(path) && !(exclude && exclude.has(path)));
+  return pickEvenlyFrom(fresh, want);
+}
+
+function pickEvenlyFrom(images, n, exclude = null) {
   if (n <= 0 || !images.length) return [];
   const excluded = exclude ? exclude.size : 0;
   const available = images.length - excluded;
@@ -1050,7 +1096,7 @@ function lockImage(path) {
   refreshLockedCellDecorations();
   // The warmed-up next slideshow set was planned without this lock.
   clearSlideshowPreload();
-  if (state.slideshow) scheduleSlideshowPreload();
+  scheduleSlideshowPreload();
   filePreviouslyPinned(path).then(filed => {
     showToast(filed ? `Locked · filed under “${PREVIOUSLY_PINNED_CATEGORY}”` : 'Locked');
   });
@@ -1064,7 +1110,7 @@ function unlockImage(path) {
   persistLockedImages();
   refreshLockedCellDecorations();
   clearSlideshowPreload();
-  if (state.slideshow) scheduleSlideshowPreload();
+  scheduleSlideshowPreload();
   showToast('Unlocked');
 }
 
@@ -1085,10 +1131,20 @@ function applyImageSlot(img, slot, position = null) {
   const cell = img.closest('.grid-cell');
   setCellAccessibility(cell, slot, position);
   img.classList.remove('loaded');
-  img.onload  = () => {
-    img.classList.add('loaded');
+  const reveal = () => {
+    if (img.getAttribute('data-src') !== slot) return;
     const loadedCell = img.closest('.grid-cell');
     if (loadedCell) applyZoomFillToCell(loadedCell);
+    img.classList.add('loaded');
+  };
+  img.onload  = () => {
+    // The crop is usually known before the image has decoded. When it is a moment behind, wait
+    // for it: a tile that appears whole and then jumps to its crop looks broken.
+    if (cropLookup && !imageCrops.has(slot)) {
+      Promise.race([cropLookup, new Promise(done => setTimeout(done, CROP_LOOKUP_WAIT_MS))]).then(reveal);
+    } else {
+      reveal();
+    }
   };
   // A file that won't decode is not a tile that should sit there blank. The
   // path is captured rather than re-read off the element: by the time the error
@@ -1149,6 +1205,7 @@ function flushImageLoadFailures() {
     if (isLocked(path)) unlockImage(path);
   }
   clearSlideshowPreload();
+  scheduleSlideshowPreload();
 
   const shown = new Set(state.displayedSlots.filter(Boolean));
   let changed = false;
@@ -1164,7 +1221,7 @@ function flushImageLoadFailures() {
   if (changed) {
     renderGrid(state.displayedSlots);
     syncHistoryHead();
-    if (state.slideshow) rescheduleSlideshowTick();
+    rescheduleSlideshowTick();
   }
   if (poolBefore && !state.allImages.length) {
     document.body.classList.add('no-folder');
@@ -1197,6 +1254,8 @@ function renderGrid(slots, options = {}) {
     ? state.displayedLayout
     : null;
   applyGridLayout(slots.length || state.imageCount, layout);
+
+  requestAutoCrops(slots);
 
   const existing = [...imageGrid.querySelectorAll('.grid-cell')];
   const pendingImageUpdates = [];
@@ -1467,6 +1526,7 @@ function createReorderGhost(sourceCell) {
   ghost.className = 'reorder-ghost';
   const clone = document.createElement('img');
   clone.src = img.currentSrc || img.src;
+  clone.style.objectViewBox = img.style.objectViewBox;
   clone.alt = '';
   clone.draggable = false;
   ghost.appendChild(clone);
@@ -1604,7 +1664,7 @@ function attachCellInteractions(cell) {
       startX: e.clientX,
       startY: e.clientY,
       dragging: false,
-      baseline: imageManualZoom.get(img) || { scale: 1, tx: 0, ty: 0 },
+      baseline: imageManualZoom.get(img) || restingPan(img, cell),
     };
     try { cell.setPointerCapture(e.pointerId); } catch { /* ignore */ }
   });
@@ -1678,7 +1738,7 @@ function attachCellInteractions(cell) {
     const img = cell.querySelector('img');
     if (!img || !img.naturalWidth) return;
     e.preventDefault();
-    const current = imageManualZoom.get(img) || { scale: 1, tx: 0, ty: 0 };
+    const current = imageManualZoom.get(img) || restingPan(img, cell);
     const nextScale = clamp(current.scale * Math.exp(-e.deltaY * MANUAL_WHEEL_ZOOM_FACTOR), 1, MANUAL_ZOOM_MAX);
     const rect = cell.getBoundingClientRect();
     const scaleRatio = nextScale / current.scale;
@@ -1709,6 +1769,7 @@ function openFloatingImage(cell) {
   const path = img.getAttribute('data-src');
   if (!path) return;
   const rect = cell.getBoundingClientRect();
+  // Auto-crop is for the grid only: an opened image is always whole, and its window has that shape.
   window.viewerAPI
     .openImageWindow(path, rect, img.naturalWidth, img.naturalHeight)
     .catch(error => {
@@ -1797,8 +1858,18 @@ function clearSlideshowPreload() {
   state.slideshowPreloadToken++;
 }
 
+// Prepared as soon as this board has settled, the next one is decoded and its known cuts are looked
+// up whenever it is asked for: by the slideshow, Space or the right arrow. This never wakes the
+// model. Not where country sets rotate: planning moves the pool on to the next country, which must
+// not happen while this one is being looked at.
+function preparesNextBoardEarly() {
+  return appSettings.autoCropUi && !usesGeoSets();
+}
+
 function startSlideshowPreload() {
-  if (!state.slideshow || document.hidden || !state.allImages.length) return;
+  state.slideshowPreloadTimer = null;
+  if (!state.slideshow && !preparesNextBoardEarly()) return;
+  if (document.hidden || !state.allImages.length) return;
 
   // Rotate before planning, not when the plan is applied: the plan preloads the images it picked,
   // so the swap has to happen while there is still time to fetch the next country's tiles. Skipped
@@ -1809,6 +1880,7 @@ function startSlideshowPreload() {
   const plan = buildNextSlideshowPlan();
   const keepAlive = [];
   const paths = [...new Set(plan.slots.filter(Boolean))].slice(0, SLIDESHOW_PRELOAD_MAX_IMAGES);
+  requestAutoCrops(plan.slots, { nextBoard: true });
 
   const preload = {
     ...plan,
@@ -1829,10 +1901,15 @@ function startSlideshowPreload() {
 function scheduleSlideshowPreload() {
   clearTimeout(state.slideshowPreloadTimer);
   state.slideshowPreloadTimer = null;
-  if (!state.slideshow || document.hidden || !state.allImages.length) return;
+  const early = preparesNextBoardEarly();
+  if (!state.slideshow && !early) return;
+  if (document.hidden || !state.allImages.length) return;
 
-  const delay = Math.max(0, state.slideshowDuration - SLIDESHOW_PRELOAD_LEAD_MS);
-  state.slideshowPreloadTimer = setTimeout(startSlideshowPreload, delay);
+  const beforeSwap = state.slideshow
+    ? Math.max(0, state.slideshowDuration - SLIDESHOW_PRELOAD_LEAD_MS)
+    : Infinity;
+  state.slideshowPreloadTimer = setTimeout(
+    startSlideshowPreload, early ? Math.min(NEXT_BOARD_PREPARE_MS, beforeSwap) : beforeSwap);
 }
 
 function takeSlideshowPreloadPlan() {
@@ -1842,10 +1919,29 @@ function takeSlideshowPreloadPlan() {
   return preload;
 }
 
+function showPreparedBoard(plan) {
+  state.chronoOffset = plan.chronoOffset;
+  state.displayedSlots = [...plan.slots];
+  state.displayedLayout = plan.layout || null;
+  renderGrid(state.displayedSlots, { stagger: state.slideshow });
+  pushHistory(state.displayedSlots, state.chronoOffset);
+  rescheduleSlideshowTick();
+  if (!state.slideshow) announce(`New set — ${plan.slots.filter(Boolean).length} images`);
+}
+
 // ==============================
 // Refresh — generate a new set
 // ==============================
 function refresh(options = {}) {
+  // An explicit new set takes the prepared board. Not in chrono, where a new set stays on the same
+  // page and the prepared one is the next page; nor when it only replays history.
+  if (options.rotate && state.displayMode === 'random' && !state.slideshowPreload?.fromHistory) {
+    const plan = takeSlideshowPreloadPlan();
+    if (plan) {
+      showPreparedBoard(plan);
+      return;
+    }
+  }
   // Only an explicit "new board" rotates the country — a refresh caused by changing the image
   // count or the zoom must not teleport you somewhere else.
   if (options.rotate) rotateSetIfActive();
@@ -1887,14 +1983,9 @@ function navigateForward() {
     syncNavButtons();
     if (!state.slideshow) announce(`Next set${navSetSuffix()}`);
   } else {
-    const preloadedPlan = state.slideshow ? takeSlideshowPreloadPlan() : null;
-    if (preloadedPlan) {
-      state.chronoOffset = preloadedPlan.chronoOffset;
-      state.displayedSlots = [...preloadedPlan.slots];
-      state.displayedLayout = preloadedPlan.layout || null;
-      renderGrid(state.displayedSlots, { stagger: true });
-      pushHistory(state.displayedSlots, state.chronoOffset);
-      rescheduleSlideshowTick();
+    const plan = takeSlideshowPreloadPlan();
+    if (plan) {
+      showPreparedBoard(plan);
       return;
     }
 
@@ -1938,7 +2029,7 @@ function syncSlideshowButton() {
   btnSlideshow.classList.toggle('active', state.slideshow);
   btnSlideshow.setAttribute('aria-pressed', state.slideshow ? 'true' : 'false');
   document.body.classList.toggle('slideshow-active', state.slideshow);
-  btnSlideshow.textContent = state.slideshow ? 'ON' : '\u23F5';
+  btnSlideshow.textContent = state.slideshow ? 'Slideshow on' : 'Slideshow off';
   btnSlideshow.setAttribute('aria-label', state.slideshow
     ? 'Slideshow is on \u2014 click to stop'
     : 'Slideshow \u2014 auto-advance sets');
@@ -1957,6 +2048,7 @@ function stopSlideshow() {
   clearTimeout(state.slideshowTimer);
   state.slideshowTimer = null;
   clearSlideshowPreload();
+  scheduleSlideshowPreload();
 }
 
 function toggleSlideshow() {
@@ -2367,6 +2459,15 @@ function toggleCategorizedRootMode(mode) {
   switchBrowseMode(state.browseMode === mode ? 'categorized' : mode);
 }
 
+// With a library loaded, an empty board means nothing ticked has images, not a missing folder.
+function syncEmptyState() {
+  const empty = !state.allImages.length;
+  document.body.classList.toggle('no-folder', empty);
+  const unticked = empty && state.browseMode === 'categorized' && hasCategorizedScan();
+  emptyStateText.textContent = unticked ? 'No images in the ticked categories' : 'Add a folder to display images';
+  btnOpenEmpty.textContent = unticked ? 'Choose Categories' : 'Add Folder';
+}
+
 function loadImagePool(images, label, mode, folder = null) {
   clearSlideshowPreload();
   resetImageFailures();
@@ -2383,7 +2484,7 @@ function loadImagePool(images, label, mode, folder = null) {
   // it's replaced, so they retire with the history that shares their scope.
   undoStack.length = 0;
   folderNameEl.textContent = label;
-  document.body.classList.toggle('no-folder', !state.allImages.length);
+  syncEmptyState();
   renderFolderButton();
   renderFolderPanelSections();
   if (state.allImages.length) refresh();
@@ -3098,7 +3199,7 @@ function rotateSetIfActive() {
     images = categorizedSetImages(set);
   }
   state.allImages = [...images].sort((a, b) => b.modified - a.modified);
-  document.body.classList.toggle('no-folder', !state.allImages.length);
+  syncEmptyState();
   // Deliberately NOT relabelling here. The new country's tiles are not on screen yet — the
   // slideshow rotates a whole preload-lead ahead of showing them — so naming it now is the
   // stale-label bug in the other direction. `pushHistory` relabels once the board is rendered.
@@ -3545,7 +3646,7 @@ function categorizedSetImages(set) {
   for (const path of set.paths) {
     const image = categorizedImageFor(path);
     if (!image) continue;
-    if (state.agentSafe && isAgentBlocked(image.category)) continue;
+    if (!mayShowInSet(image)) continue;
     out.push(image);
   }
   return out;
@@ -3563,6 +3664,13 @@ function categorizedFilteredImages(mode = state.browseMode) {
   // `geoSidePaths` — go through `applyBlendPool`/`buildBlendPool` rather than this.
   if (usesBlendPool(mode)) return buildBlendPool(activeCategorizedSet()).images;
   return state.categorizedImages.filter(inCategoryFilter);
+}
+
+// A country set keeps its members whatever they are filed under, except for the categories that have
+// to be ticked to be seen at all.
+function mayShowInSet(image) {
+  if (state.agentSafe && isAgentBlocked(image.category)) return false;
+  return !TICK_TO_SHOW_CATEGORIES.has(image.category) || state.categorizedCategoryFilter.has(image.category);
 }
 
 // "Would the category pool show this image?" — shared so a mix rotation, which decides one image
@@ -3586,7 +3694,7 @@ function finalizeCategorizedImagePool(images, label) {
   state.browseMode = 'categorized';
   state.viewedBrowseMode = 'categorized';
   folderNameEl.textContent = label;
-  document.body.classList.toggle('no-folder', !state.allImages.length);
+  syncEmptyState();
   renderFolderButton();
   renderFolderPanelSections();
 
@@ -3601,6 +3709,9 @@ function finalizeCategorizedImagePool(images, label) {
       clearGridCells();
       syncNavButtons();
     }
+  } else {
+    // The board stays, but the one prepared from the old pool is gone.
+    scheduleSlideshowPreload();
   }
   persistSettings();
 }
@@ -3650,9 +3761,7 @@ async function enterCategorizedMode(
     state.categorizedImages = [...partialImages];
     state.categorizedCategories = payload.categories || state.categorizedCategories;
     if (partialPoolShown) return;
-    const filtered = state.categorizedCategoryFilter.size
-      ? partialImages.filter(image => state.categorizedCategoryFilter.has(image.category))
-      : partialImages;
+    const filtered = partialImages.filter(inCategoryFilter);
     // Super Image Viewer fills a grid, so wait only until that first grid can
     // be populated (normally the next 100 ms batch), not for the whole library.
     const initialImageTarget = Math.max(1, state.imageCount - state.emptyCount);
@@ -3672,13 +3781,17 @@ async function enterCategorizedMode(
       // started (scanNumber), or the user moved to a different SOURCE entirely
       // while this one ran (current) — a folder scan that finished first used
       // to be silently replaced by this one seconds later.
-      if (scanNumber !== categorizedScanSequence || !current()) return false;
+      if (scanNumber !== categorizedScanSequence || !current()) {
+        // The native side now believes this window holds the scan it just threw away.
+        labelsNeedEverything = true;
+        return false;
+      }
+      labelsNeedEverything = false;
       state.categorizedRoot = scan.root;
       state.categorizedImages = scan.images;
       state.categorizedCategories = scan.categories;
-      const available = new Set(scan.categories.map(category => category.name));
-      const kept = [...state.categorizedCategoryFilter].filter(name => available.has(name));
-      state.categorizedCategoryFilter = new Set(kept.length ? kept : [...available]);
+      // The filter is never widened here. It used to tick every category when none of the ticked
+      // ones existed, or none was ticked, and that put Explicit on the board unasked.
       renderCategorizedRootRow();
       renderCategoriesPanel();
       // Only now: sets resolve member hashes through the cache this scan just wrote, so loading
@@ -3718,6 +3831,135 @@ async function enterCategorizedMode(
 
   return eager ? Promise.race([eagerFirstImages, finalize]) : finalize;
 }
+
+// ==============================
+// Labels changed on disk
+// ==============================
+// Image Categorizer (and image-viewer-tauri) relabel images while this window is open. Without
+// this, an image filed as Explicit an hour ago keeps being dealt from the pool under its old label.
+const LABEL_CHECK_MS = 4000;
+let labelsNeedEverything = false;
+let labelCheckBusy = false;
+
+async function checkForLabelChanges() {
+  // A running scan brings the current labels itself.
+  if (labelCheckBusy || categorizedScanProgress || !hasCategorizedScan()) return;
+  labelCheckBusy = true;
+  const root = state.categorizedRoot;
+  const scanNumber = categorizedScanSequence;
+  const everything = labelsNeedEverything;
+  try {
+    const changes = await window.viewerAPI.refreshCategorizedLabels(root, everything);
+    if (!changes) return;
+    if (scanNumber !== categorizedScanSequence || root !== state.categorizedRoot) {
+      labelsNeedEverything = true;
+      return;
+    }
+    if (everything) labelsNeedEverything = false;
+    applyLabelChanges(changes);
+  } catch (error) {
+    // Asked again in a few seconds; the board keeps the labels it has.
+    console.warn('Label refresh failed:', error);
+  } finally {
+    labelCheckBusy = false;
+  }
+}
+
+// Whether the live pool is one that a label decides membership of, for this image.
+function labelDecidesPool(path) {
+  return state.browseMode === 'categorized' || (usesBlendPool() && !state.geoSidePaths.has(path));
+}
+
+function applyLabelChanges({ categories, changed, unlabelled }) {
+  const leaving = new Set();
+  const joining = [];
+  const added = [];
+  const relabel = (image, category) => {
+    const wasShown = inCategoryFilter(image);
+    image.category = category;
+    if (labelDecidesPool(image.path)) {
+      const isShown = inCategoryFilter(image);
+      if (wasShown && !isShown) leaving.add(image.path);
+      if (!wasShown && isShown) joining.push(image);
+    } else if (usesCategorizedRoot() && !mayShowInSet(image)) {
+      leaving.add(image.path);
+    }
+  };
+
+  let touched = 0;
+  for (const next of changed) {
+    const image = categorizedImageFor(next.path);
+    if (!image) {
+      added.push(next);
+      if (labelDecidesPool(next.path) && inCategoryFilter(next)) joining.push(next);
+    } else if (image.category !== next.category) {
+      relabel(image, next.category);
+    } else {
+      continue;
+    }
+    touched++;
+  }
+  const gone = new Set(unlabelled.filter(path => categorizedImageFor(path)));
+  for (const path of gone) relabel(categorizedImageFor(path), null);
+  if (!touched && !gone.size) return;
+
+  // The lookup index follows the array's identity, so replace it only when membership changed.
+  if (added.length || gone.size) {
+    state.categorizedImages = [...state.categorizedImages.filter(image => !gone.has(image.path)), ...added];
+  }
+  const counts = new Map();
+  for (const { category } of state.categorizedImages) counts.set(category, (counts.get(category) || 0) + 1);
+  // The filter is left as it is: a category that appears here starts unticked, and a ticked one
+  // that has just emptied stays ticked for when it fills again.
+  state.categorizedCategories = categories
+    .filter(name => counts.has(name))
+    .map(name => ({ name, count: counts.get(name) }));
+  renderCategoriesPanel();
+  updatePoolForLabels(leaving, joining);
+}
+
+// Take images out of the live pool, and put others in, without starting it over: the board,
+// history, locks and the slideshow countdown all carry on, and only the tiles that left change.
+function updatePoolForLabels(leaving, joining) {
+  const inPool = new Set(state.allImages.map(image => image.path));
+  const arriving = joining.filter(image => !inPool.has(image.path));
+  const removed = [...leaving].filter(path => inPool.has(path));
+  if (!arriving.length && !removed.length) return;
+
+  const hadPool = state.allImages.length > 0;
+  state.allImages = [...state.allImages.filter(image => !leaving.has(image.path)), ...arriving]
+    .sort((a, b) => b.modified - a.modified);
+  syncEmptyState();
+
+  // Undoing a hide must not bring back an image that has since left the filter.
+  for (let i = undoStack.length - 1; i >= 0; i--) {
+    if (undoStack[i].type === 'hide' && leaving.has(undoStack[i].path)) undoStack.splice(i, 1);
+  }
+  if (!hadPool) {
+    refresh();
+    return;
+  }
+  if (!removed.length) return;
+
+  const planned = state.slideshowPreload?.slots.some(path => leaving.has(path));
+  if (planned) {
+    // Only the plan is dropped. Restarting the countdown too would let a categorizer that saves
+    // every few seconds keep the slideshow from ever advancing.
+    clearSlideshowPreload();
+    startSlideshowPreload();
+  }
+  for (const path of removed) purgeFromHistory(path);
+  const vacated = state.displayedSlots.flatMap((path, index) => (leaving.has(path) ? [index] : []));
+  if (!vacated.length) return;
+  for (const index of vacated) state.displayedSlots[index] = null;
+  for (const index of vacated) {
+    state.displayedSlots[index] = pickReplacementImage(new Set(state.displayedSlots.filter(Boolean)));
+  }
+  renderGrid(state.displayedSlots);
+  syncHistoryHead();
+}
+
+setInterval(checkForLabelChanges, LABEL_CHECK_MS);
 
 // Both root-choose buttons land here — the root is shared by categorized and geo, so picking one
 // from the geo panel keeps you in geo rather than dumping you back into the category list.
@@ -4232,9 +4474,7 @@ function restoreToHistory(hits, path) {
 
 // Pick a fresh image from the current pool that isn't already on screen.
 function pickReplacementImage(shownPaths) {
-  const candidates = state.allImages.filter(image => !shownPaths.has(image.path));
-  if (!candidates.length) return null;
-  return candidates[Math.floor(Math.random() * candidates.length)].path;
+  return pickRandom(1, shownPaths)[0] || null;
 }
 
 // Drop `path` from the session pool and swap its on-screen slot for a new
@@ -4260,7 +4500,7 @@ function removeDisplayedImage(path) {
   state.displayedSlots[slotIndex] = pickReplacementImage(shown);
   renderGrid(state.displayedSlots);
   syncHistoryHead();
-  if (state.slideshow) rescheduleSlideshowTick();
+  rescheduleSlideshowTick();
   return removal;
 }
 
@@ -4285,7 +4525,7 @@ function restoreRemovedImage(removal) {
     renderGrid(state.displayedSlots);
     syncHistoryHead();
   }
-  if (state.slideshow) rescheduleSlideshowTick();
+  rescheduleSlideshowTick();
 }
 
 // ==============================
@@ -4469,7 +4709,10 @@ function syncMergeControls() {
     : 'Merged cells are off — merge cells to show fewer, larger images per set');
   mergeRatioSlider.disabled = !state.mergeEnabled;
   if (mergeRatioSlider.value !== String(state.mergeRatio)) mergeRatioSlider.value = state.mergeRatio;
-  mergeRatioValue.textContent = compact;
+  // The slider shows the percentage; what it comes to is the part worth spelling out.
+  const merging = state.mergeEnabled && max > 0;
+  mergeRatioValue.textContent = merging ? `≈ ${expectedSlotCount()}` : 'off';
+  document.getElementById('merge-ratio-unit').hidden = !merging;
   mergeRatioSlider.setAttribute('aria-valuetext', `${state.mergeRatio} percent — ${detail}`);
 
   mergePanelToggle.checked = state.mergeEnabled;
@@ -4713,21 +4956,22 @@ function portraitFillTransformForImage(img, cell, coverMode, basePosition) {
   const rect = cell.getBoundingClientRect();
   if (!rect.width || !rect.height) return null;
 
-  const imageAspect = img.naturalHeight / img.naturalWidth;
+  const { w, h } = shownSize(img);
+  const imageAspect = h / w;
   const cellAspect = rect.height / rect.width;
   if (imageAspect <= Math.max(PORTRAIT_AUTO_BIAS_MIN_ASPECT, cellAspect * 1.05)) {
     return null;
   }
 
-  const containScale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-  const coverScale = Math.max(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+  const containScale = Math.min(rect.width / w, rect.height / h);
+  const coverScale = Math.max(rect.width / w, rect.height / h);
   if (containScale <= 0) return null;
 
   const fillScale = coverScale / containScale;
   const extraScale = Math.min(zoomFillScale(appSettings.zoomFillAmount), PORTRAIT_FILL_MAX_EXTRA_SCALE);
   const scale = fillScale * extraScale;
-  const renderedW = img.naturalWidth * containScale * scale;
-  const renderedH = img.naturalHeight * containScale * scale;
+  const renderedW = w * containScale * scale;
+  const renderedH = h * containScale * scale;
   const maxTx = Math.max(0, (renderedW - rect.width) / 2);
   const maxTy = Math.max(0, (renderedH - rect.height) / 2);
   const biasStepPercent = 5 * ZOOM_BIAS_STEP_SCALE;
@@ -4805,9 +5049,10 @@ function isManualZoomActive(manual) {
 }
 
 function manualZoomOverflow(img, rect, totalScale) {
-  const coverScale = Math.max(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-  const renderedW = img.naturalWidth * coverScale * totalScale;
-  const renderedH = img.naturalHeight * coverScale * totalScale;
+  const { w, h } = shownSize(img);
+  const coverScale = Math.max(rect.width / w, rect.height / h);
+  const renderedW = w * coverScale * totalScale;
+  const renderedH = h * coverScale * totalScale;
   return {
     maxTx: Math.max(0, (renderedW - rect.width) / 2),
     maxTy: Math.max(0, (renderedH - rect.height) / 2),
@@ -4847,8 +5092,9 @@ function applyManualOverride(cell) {
   }
   const totalScale = zoomFillScale(appSettings.zoomFillAmount) * manual.scale;
   const rect = cell.getBoundingClientRect();
-  const containScale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-  const coverScale = Math.max(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+  const { w, h } = shownSize(img);
+  const containScale = Math.min(rect.width / w, rect.height / h);
+  const coverScale = Math.max(rect.width / w, rect.height / h);
   const resetToContainFit = manual.resetting && !isZoomFillCover(appSettings.zoomFillAmount);
   // contain paints the whole image at containScale; scaling by coverScale/
   // containScale brings it to the cover size manualZoomOverflow assumes, so the
@@ -4900,6 +5146,204 @@ function zoomFillGlobals() {
   return { coverMode, position, curtainSide, curtainCoverage };
 }
 
+// ------------------------------------------------------------------
+// Auto-crop: browser and app UI cut off the images shown
+// ------------------------------------------------------------------
+// Rust finds the UI once per image (autocrop.rs) and AutoCrop (autocrop.js) picks the cut for the
+// cell's shape. It is applied as `object-view-box`, so everything below sees the cut as if it were
+// the image: fill, fit, portrait fill, dragging and zooming all work on it unchanged, as long as
+// they ask shownSize() and never naturalWidth. With the feature off no image has a cut and every
+// path here is the one that existed before.
+const imageCrops = new Map();     // path -> crop, or null for an image with no UI on it
+const wantedCrops = new Set();    // paths this window has asked about
+const readyImages = new Set();    // paths known to show without UI, in every source
+const imageCuts = new WeakMap();  // img -> { key, w, h, x, y, resting }
+let cropLookup = null;
+
+function imageCrop(img) {
+  if (!appSettings.autoCropUi) return null;
+  const crop = imageCrops.get(img.getAttribute('data-src'));
+  // A rotated photo decodes to other dimensions here than in Rust, and its boxes would not fit.
+  return crop && crop.w === img.naturalWidth && crop.h === img.naturalHeight ? crop : null;
+}
+
+function shownSize(img) {
+  return imageCuts.get(img) || { w: img.naturalWidth, h: img.naturalHeight };
+}
+
+function updateImageCut(img, cell, coverMode) {
+  const crop = imageCrop(img);
+  if (!crop) {
+    if (imageCuts.delete(img)) img.style.objectViewBox = '';
+    return null;
+  }
+  let aspect = 0;
+  if (coverMode) {
+    const rect = cell.getBoundingClientRect();
+    if (rect.width && rect.height) aspect = rect.width / rect.height;
+  }
+  const key = `${img.getAttribute('data-src')}|${aspect.toFixed(3)}`;
+  const known = imageCuts.get(img);
+  if (known && known.key === key) return known;
+  const { rect, x, y } = AutoCrop.solve(crop, aspect);
+  const cut = { key, w: rect[2] - rect[0], h: rect[3] - rect[1], x, y, resting: null };
+  imageCuts.set(img, cut);
+  img.style.objectViewBox = AutoCrop.viewBox(rect, crop.w, crop.h);
+  return cut;
+}
+
+// The user's nudge (L/R/U/D) counts from where the cut rests, and stops at its edges.
+function cutPosition(cut, position) {
+  return {
+    x: clamp(cut.x + position.x - 50, 0, 100),
+    y: clamp(cut.y + position.y - 50, 0, 100),
+  };
+}
+
+// Where a drag or a wheel zoom starts from. A cut can rest off-centre, and starting from the
+// centre would make the image jump under the cursor.
+function restingPan(img, cell) {
+  const cut = imageCuts.get(img);
+  if (!cut || !cut.resting) return { scale: 1, tx: 0, ty: 0 };
+  const { maxTx, maxTy } = manualZoomOverflow(
+    img, cell.getBoundingClientRect(), zoomFillScale(appSettings.zoomFillAmount));
+  return {
+    scale: 1,
+    tx: maxTx * (1 - cut.resting.x / 50),
+    ty: maxTy * (1 - cut.resting.y / 50),
+  };
+}
+
+// Whole images with their UI on are not what "ready" is about, so this needs the crop to be on.
+function prefersReadyImages() {
+  return appSettings.autoCropUi && appSettings.autoCropPreferReady;
+}
+
+async function loadReadyImages() {
+  for (const path of await window.viewerAPI.autocropReady()) readyImages.add(path);
+  syncAutoCropControls();
+}
+
+function setAutoCropPreferReady(enabled) {
+  appSettings.autoCropPreferReady = !!enabled;
+  syncAutoCropControls();
+  // The set prepared next was drawn the other way.
+  rescheduleSlideshowTick();
+  persistSettings();
+}
+
+function noteImageCrop(path, crop) {
+  imageCrops.set(path, crop);
+  if (!crop) return;
+  for (const img of imageGrid.querySelectorAll('img')) {
+    if (img.getAttribute('data-src') !== path || !img.naturalWidth) continue;
+    const cell = img.closest('.grid-cell');
+    if (cell) applyZoomFillToCell(cell);
+  }
+}
+
+// Look up the crops of a board. While a run is going, the images nobody has looked at yet are
+// examined next and arrive one by one through onAutocropResult; otherwise they are shown whole.
+function requestAutoCrops(slots, { nextBoard = false } = {}) {
+  if (!appSettings.autoCropUi) return;
+  const paths = [...new Set(slots)].filter(path => path && !imageCrops.has(path));
+  if (!paths.length) return;
+  paths.forEach(path => wantedCrops.add(path));
+  const lookup = window.viewerAPI.autocropGet(paths, { nextBoard })
+    .then(views => views.forEach(view => { if (view.known) noteImageCrop(view.path, view.crop); }))
+    .catch(error => console.error('Auto-crop lookup failed:', error))
+    .finally(() => { if (cropLookup === lookup) cropLookup = null; });
+  if (!nextBoard) cropLookup = lookup;
+}
+
+function setAutoCropUi(enabled) {
+  appSettings.autoCropUi = !!enabled;
+  syncAutoCropControls();
+  applyZoomFillToImages();
+  requestAutoCrops(state.displayedSlots);
+  scheduleSlideshowPreload();
+  persistSettings();
+}
+
+function syncAutoCropControls() {
+  const on = appSettings.autoCropUi;
+  btnAutoCrop.classList.toggle('active', on);
+  btnAutoCrop.setAttribute('aria-pressed', String(on));
+  settingAutoCrop.checked = on;
+  settingAutoCropPrefer.checked = appSettings.autoCropPreferReady;
+  settingAutoCropPrefer.disabled = !on;
+  if (state.settingsOpen) {
+    const ready = state.allImages.reduce((count, image) => count + readyImages.has(image.path), 0);
+    settingAutoCropReady.textContent = `${formatCount(ready)} of ${formatCount(state.allImages.length)} known so far`;
+  }
+  if (document.activeElement !== settingAutoCropModel) settingAutoCropModel.value = appSettings.autoCropModel;
+  const { running, done, total, failed, note } = autoCropStatus;
+  settingAutoCropPrecut.textContent = running ? 'Stop pre-cutting' : 'Pre-cut current source';
+  settingAutoCropPrecut.disabled = !running && !appSettings.autoCropModel;
+  const parts = [];
+  if (!appSettings.autoCropModel) parts.push('Set the LM Studio model to find UI on new images.');
+  else if (note) parts.push(note);
+  if (total) {
+    parts.push(`${formatCount(done)} of ${formatCount(total)} done${failed ? `, ${formatCount(failed)} unreadable` : ''}`);
+    if (running && !note) parts.push(autoCropTimeLeft());
+  }
+  settingAutoCropStatus.textContent = parts.filter(Boolean).join(' · ');
+}
+
+let autoCropStatus = { running: false, done: 0, total: 0, failed: 0, note: null };
+let autoCropPace = [];            // [time, done] over the last minute
+
+function onAutocropStatus(status) {
+  autoCropStatus = status;
+  const now = Date.now();
+  autoCropPace = status.running
+    ? [...autoCropPace.filter(([at, done]) => now - at < 60000 && done <= status.done), [now, status.done]]
+    : [];
+  syncAutoCropControls();
+}
+
+function autoCropTimeLeft() {
+  if (autoCropPace.length < 2) return '';
+  const [at, done] = autoCropPace[0];
+  const [lastAt, lastDone] = autoCropPace[autoCropPace.length - 1];
+  if (lastAt - at < 5000 || lastDone <= done) return '';
+  const minutes = (autoCropStatus.total - lastDone) * (lastAt - at) / (lastDone - done) / 60000;
+  return minutes >= 90 ? `about ${Math.round(minutes / 60)} h left` : `about ${Math.max(1, Math.round(minutes))} min left`;
+}
+
+// The boards on screen and up next go first in any run.
+function requestVisibleAutoCrops() {
+  requestAutoCrops(state.displayedSlots);
+  if (state.slideshowPreload) requestAutoCrops(state.slideshowPreload.slots, { nextBoard: true });
+}
+
+// Rust says it is time for a sitting (sitting.rs). One window answers for the app. With a country
+// set showing, the ticked categories are examined as well: a set alone is over in a minute, and the
+// next sitting is half a day away.
+async function onAutocropSitting(minutes) {
+  if (!appSettings.autoCropUi || await window.viewerAPI.getWindowLabel() !== 'main') return;
+  const images = usesGeoSets()
+    ? [...state.allImages, ...state.categorizedImages.filter(inCategoryFilter)]
+    : state.allImages;
+  const paths = [...new Set(images.map(image => image.path))];
+  if (!paths.length) return;
+  onAutocropStatus(await window.viewerAPI.autocropPrecut(paths, minutes));
+  requestVisibleAutoCrops();
+}
+
+async function toggleAutoCropPrecut() {
+  try {
+    const starting = !autoCropStatus.running;
+    onAutocropStatus(starting
+      ? await window.viewerAPI.autocropPrecut(state.allImages.map(image => image.path))
+      : await window.viewerAPI.autocropStop());
+    if (starting) requestVisibleAutoCrops();
+  } catch (error) {
+    console.error('Pre-cut failed:', error);
+    showToast('Could not start pre-cutting');
+  }
+}
+
 // Applies zoom-fill/portrait-fill/manual-zoom/curtain to a single cell. Call
 // this directly (instead of applyZoomFillToImages) whenever only one cell
 // changed — it skips the getBoundingClientRect layout read that a full-grid
@@ -4908,9 +5352,11 @@ function applyZoomFillToCell(cell, globals = zoomFillGlobals()) {
   const { coverMode, position, curtainSide, curtainCoverage } = globals;
   const img = cell.querySelector('img');
   if (img) {
-    const imgPosition = zoomPositionForImage(img, position, coverMode);
+    const cut = updateImageCut(img, cell, coverMode);
+    const imgPosition = cut ? cutPosition(cut, position) : zoomPositionForImage(img, position, coverMode);
     const imgPositionValue = `${imgPosition.x}% ${imgPosition.y}%`;
     const portraitFill = portraitFillTransformForImage(img, cell, coverMode, position);
+    if (cut) cut.resting = coverMode && portraitFill === null ? imgPosition : null;
     if (portraitFill !== null) {
       img.style.objectFit = 'contain';
       img.style.objectPosition = '50% 50%';
@@ -5077,6 +5523,7 @@ function setSettingsOpen(open) {
   btnSettings.classList.toggle('active', open);
   settingsPanel.setAttribute('aria-hidden', open ? 'false' : 'true');
   if (open) {
+    syncAutoCropControls();
     settingsReturnFocus = document.activeElement;
     const first = settingsPanel.querySelector('button, input, select, [tabindex]');
     if (first) first.focus();
@@ -5152,6 +5599,9 @@ async function persistSettings() {
       autoSlideshowSource: appSettings.autoSlideshowSource,
       autoHideUiOnStartup: appSettings.autoHideUiOnStartup,
       instantFilterCategorized: appSettings.instantFilterCategorized,
+      autoCropUi: appSettings.autoCropUi,
+      autoCropPreferReady: appSettings.autoCropPreferReady,
+      autoCropModel: appSettings.autoCropModel,
       firstDisplayFolderEnabled: false,
       firstDisplayFolder: null,
       secondaryDisplayFolderEnabled: false,
@@ -5297,7 +5747,14 @@ btnFolder.addEventListener('click', e => {
   e.stopPropagation();
   setFolderPanelOpen(!folderPanel.classList.contains('open'));
 });
-btnOpenEmpty.addEventListener('click', addMultiFolder);
+btnOpenEmpty.addEventListener('click', e => {
+  if (state.browseMode === 'categorized' && hasCategorizedScan()) {
+    e.stopPropagation();
+    setFolderPanelOpen(true);
+  } else {
+    addMultiFolder();
+  }
+});
 folderMultiAdd.addEventListener('click', addMultiFolder);
 categorizedRootChoose.addEventListener('click', () => chooseCategorizedRoot('categorized'));
 geoRootChoose.addEventListener('click', () => chooseCategorizedRoot('geo'));
@@ -5547,6 +6004,22 @@ settingAutoHideUi.addEventListener('change', async () => {
   await persistSettings();
 });
 
+btnAutoCrop.addEventListener('click', () => setAutoCropUi(!appSettings.autoCropUi));
+settingAutoCrop.addEventListener('change', () => setAutoCropUi(settingAutoCrop.checked));
+settingAutoCropPrefer.addEventListener('change', () => setAutoCropPreferReady(settingAutoCropPrefer.checked));
+settingAutoCropPrecut.addEventListener('click', toggleAutoCropPrecut);
+settingAutoCropModel.addEventListener('change', async () => {
+  appSettings.autoCropModel = settingAutoCropModel.value.trim();
+  syncAutoCropControls();
+  // Rust reads the model from the saved settings, so save before asking.
+  await persistSettings();
+  requestAutoCrops(state.displayedSlots);
+  if (!state.slideshowPreload) scheduleSlideshowPreload();
+});
+// Images that could not be looked at (server off, card busy, window minimized) get another chance
+// when the user comes back to the window.
+window.addEventListener('focus', requestVisibleAutoCrops);
+
 settingInstantFilter.addEventListener('change', async () => {
   appSettings.instantFilterCategorized = settingInstantFilter.checked;
   await persistSettings();
@@ -5761,6 +6234,14 @@ document.addEventListener('keydown', e => {
     return;
   }
 
+  // U — cut browser and app UI off the images, or show them whole
+  if ((e.key === 'u' || e.key === 'U') && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    setAutoCropUi(!appSettings.autoCropUi);
+    showToast(appSettings.autoCropUi ? 'UI cropped out' : 'Images shown whole');
+    return;
+  }
+
   // G — flip between the categorized library and geo country sets
   if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
@@ -5926,7 +6407,7 @@ function finishStartupLoadingAfterFirstImage() {
 // category (Explicit), and setAgentSafe(true) extends that guarantee to the
 // whole window (human UI included) for the session.
 window.SIV = {
-  version: '1.6',
+  version: '1.8',
 
   // --- introspection ---
   blockedCategories: () => [...AGENT_BLOCKED_CATEGORIES],
@@ -5978,6 +6459,16 @@ window.SIV = {
         merged: state.displayedLayout ? state.displayedLayout.merged : 0,
         cells: state.displayedSlots.length,
         expectedCells: expectedSlotCount(),
+      },
+      // UI cropping. `pending` images on the board have not been looked at yet and show whole.
+      autoCrop: {
+        enabled: appSettings.autoCropUi,
+        preferReady: appSettings.autoCropPreferReady,
+        ready: readyImages.size,
+        model: appSettings.autoCropModel,
+        cut: state.displayedSlots.filter(path => path && imageCrops.get(path)).length,
+        pending: state.displayedSlots.filter(path => path && !imageCrops.has(path)).length,
+        precut: { ...autoCropStatus },
       },
       // Alt's alternation. `boardIsGeo` describes the board ON SCREEN; `upcoming` is the pattern
       // from here, so an agent can tell "one more board" from "four more" before the set it wants.
@@ -6082,6 +6573,12 @@ window.SIV = {
   setMergeRatio(ratio) {
     setMergeRatio(Number(ratio));
     return this.getState().merge;
+  },
+
+  // --- UI cropping ---
+  setAutoCrop(enabled) {
+    setAutoCropUi(!!enabled);
+    return this.getState().autoCrop;
   },
 
   // --- favorites (global, path-keyed, and reachable from every browse mode) ---
@@ -6214,6 +6711,9 @@ armStartupWatchdog();
       : autoSlideshowSourceForMode(loadedStartupBrowseMode);
     appSettings.autoHideUiOnStartup = !!s.autoHideUiOnStartup;
     appSettings.instantFilterCategorized = s.instantFilterCategorized !== false;
+    appSettings.autoCropUi = s.autoCropUi !== false;
+    appSettings.autoCropPreferReady = s.autoCropPreferReady !== false;
+    appSettings.autoCropModel = s.autoCropModel || '';
     appSettings.startupBrowseMode = loadedStartupBrowseMode;
     appSettings.startupMultiFolders = uniqueFolders([
       ...(Array.isArray(s.startupMultiFolders) ? s.startupMultiFolders : []),
@@ -6245,6 +6745,20 @@ armStartupWatchdog();
     settingAutoSlideshowSource.value = appSettings.autoSlideshowSource;
     settingAutoHideUi.checked = appSettings.autoHideUiOnStartup;
     settingInstantFilter.checked = appSettings.instantFilterCategorized;
+    syncAutoCropControls();
+    // Before the first set is drawn, but never holding it up for long.
+    await Promise.race([
+      loadReadyImages().catch(error => console.error('Failed to load ready images:', error)),
+      new Promise(done => setTimeout(done, 1000)),
+    ]);
+    window.viewerAPI.onAutocropResult(({ path, crop, clean }) => {
+      if (clean) readyImages.add(path);
+      if (wantedCrops.has(path)) noteImageCrop(path, crop);
+    }).catch(error => console.error('Failed to listen for crops:', error));
+    window.viewerAPI.onAutocropSitting(minutes => onAutocropSitting(minutes)
+      .catch(error => console.error('Auto-crop sitting failed:', error)));
+    window.viewerAPI.onAutocropStatus(onAutocropStatus)
+      .catch(error => console.error('Failed to listen for crop status:', error));
     renderMultiFolderList();
     renderCategorizedRootRow();
     renderCategoriesPanel();
