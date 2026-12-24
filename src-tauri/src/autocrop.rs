@@ -53,6 +53,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// until that app has loaded its own. Loading the model straight back would take it from them, so
 /// for this long only a model somebody else has loaded is used.
 const YIELD_FOR: Duration = Duration::from_secs(600);
+/// The same, when the model went between two requests and nothing failed: there it may only have
+/// been tidied away, so this is just long enough for the other app's model to show on the card.
+const GONE_FOR: Duration = Duration::from_secs(90);
+const GONE_NOTE: &str = "Another app unloaded the model. Trying again in a minute or two.";
 const YIELD_NOTE: &str = "Another app needed the graphics card. Trying again within ten minutes.";
 
 const CACHE_FILE_NAME: &str = "ui-boxes.jsonl";
@@ -161,6 +165,29 @@ struct Engine {
     gate: Mutex<Option<(Instant, Result<String, String>)>>,
     /// When the model was last pulled out from under a request.
     taken_away: Mutex<Option<Instant>>,
+    residency: Mutex<Residency>,
+}
+
+/// Notices that the model was unloaded while this app was not asking it anything.
+#[derive(Default)]
+struct Residency {
+    seen: Option<Instant>,
+    gone: Option<Instant>,
+}
+
+impl Residency {
+    /// Told what was just seen; answers whether loading the model would be taking the card back
+    /// from somebody. A model that has been quiet for its whole idle time left by itself.
+    fn look(&mut self, loaded: bool, now: Instant) -> bool {
+        if loaded {
+            *self = Residency { seen: Some(now), gone: None };
+            return false;
+        }
+        if self.seen.take().is_some_and(|seen| now - seen < Duration::from_secs(IDLE_TTL_SECS.into())) {
+            self.gone = Some(now);
+        }
+        self.gone.is_some_and(|gone| now - gone < GONE_FOR)
+    }
 }
 
 enum Fail {
@@ -200,12 +227,14 @@ fn engine(app: &AppHandle) -> Result<&'static Engine, String> {
                 .build(),
             gate: Mutex::new(None),
             taken_away: Mutex::new(None),
+            residency: Mutex::default(),
         }
     });
     if created {
         for _ in 0..WORKERS {
-            let app = app.clone();
-            std::thread::spawn(move || engine.work(&app));
+            // One handle for all the workers, never cloned or dropped by them.
+            let app = crate::APP.get_or_init(|| app.clone());
+            std::thread::spawn(move || engine.work(app));
         }
     }
     Ok(engine)
@@ -384,6 +413,7 @@ impl Engine {
                 r#"{{"model":{},"max_tokens":1,"reasoning_effort":"none","ttl":{IDLE_TTL_SECS},"messages":[{{"role":"user","content":"."}}]}}"#,
                 serde_json::json!(model),
             ))?;
+            lock(&self.residency).look(true, Instant::now());
         }
         Ok(model)
     }
@@ -408,11 +438,16 @@ impl Engine {
             .map(|entry| entry["state"].as_str().unwrap_or_default().to_string())
             .ok_or_else(|| format!("LM Studio has no model called {model}."))?;
         if state == "loaded" {
+            lock(&self.residency).look(true, Instant::now());
             return Ok((model, true));
         }
         if state != "loading" {
+            let gone = lock(&self.residency).look(false, Instant::now());
             if lock(&self.taken_away).is_some_and(|at| at.elapsed() < YIELD_FOR) {
                 return Err(YIELD_NOTE.into());
+            }
+            if gone {
+                return Err(GONE_NOTE.into());
             }
             if gpu_sample().is_some_and(|(busy, free)| free < LOAD_FREE_MIB || busy >= LOAD_MAX_BUSY_PCT) {
                 return Err("The graphics card is in use, so the model was not loaded.".into());
@@ -727,6 +762,32 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert!(cache.known["cut"].clean && cache.known["none"].clean && !cache.known["page"].clean);
         assert!(cache.paths.is_empty(), "lines from before paths were kept still load");
+    }
+
+    /// 2026-12-24: unloaded between two requests, loaded straight back, and both models on a card
+    /// that holds one.
+    #[test]
+    fn a_model_that_vanishes_quietly_is_left_alone_for_a_while() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut model = Residency::default();
+        assert!(!model.look(false, at(0)), "never seen loaded, so nobody took it");
+        assert!(!model.look(true, at(10)));
+        assert!(model.look(false, at(24)));
+        assert!(model.look(false, at(24 + 89)));
+        assert!(!model.look(false, at(24 + 90)), "then the card itself says who is using it");
+    }
+
+    #[test]
+    fn a_model_that_idled_out_may_be_loaded_again() {
+        let start = Instant::now();
+        let mut model = Residency::default();
+        model.look(true, start);
+        assert!(!model.look(false, start + Duration::from_secs(IDLE_TTL_SECS.into())));
+        model.look(true, start + Duration::from_secs(400));
+        assert!(model.look(false, start + Duration::from_secs(410)));
+        assert!(!model.look(true, start + Duration::from_secs(420)), "somebody loaded it: use it");
+        assert!(model.look(false, start + Duration::from_secs(430)));
     }
 
     #[test]
