@@ -62,6 +62,7 @@ const MAX_WIDE_CELLS = 4;
 // the image is filed into this category so it can be found later in the
 // image-categorizer app (the user created this exact category name there).
 const PREVIOUSLY_PINNED_CATEGORY = 'Previously pinned';
+const LOW_QUALITY_MARK = 'low quality';
 const LOCKED_IMAGES_STORAGE_KEY = 'superImageViewer.lockedImages';
 
 function clamp(value, min, max) {
@@ -1211,18 +1212,19 @@ function refreshLockedCellDecorations() {
   });
 }
 
+// The categorizer library an image belongs to: the one being browsed, else the nearest one above the file.
+async function libraryRootFor(path) {
+  if (usesCategorizedRoot() && state.categorizedRoot) return state.categorizedRoot;
+  return window.viewerAPI.findCategorizerRoot(path).catch(() => null);
+}
+
 // File a pinned image into the "Previously pinned" category so it can be found
 // later in the image-categorizer app. Uses the active categorized root when
 // browsing one; otherwise locates the nearest categorizer sidecar above the
 // file. Silently no-ops when the image isn't inside any categorizer library.
 async function filePreviouslyPinned(path) {
   try {
-    let root = null;
-    if (usesCategorizedRoot() && state.categorizedRoot) {
-      root = state.categorizedRoot;
-    } else if (window.viewerAPI.findCategorizerRoot) {
-      root = await window.viewerAPI.findCategorizerRoot(path).catch(() => null);
-    }
+    const root = await libraryRootFor(path);
     if (!root) return false;
     await window.viewerAPI.setImageCategory(root, path, PREVIOUSLY_PINNED_CATEGORY);
     // Sorted by type, that is a mark: the picture keeps its type.
@@ -3974,7 +3976,10 @@ function noteTypes(types, cameFrom) {
   appSettings.startupCategorizedCategoryFilter = startup.names;
   if (now.text) state.view = { ...state.view, text: now.text };
   const startupText = startup.text || now.text;
-  if (startupText) appSettings.startupView = { ...mediaFilter.normalize(appSettings.startupView), text: startupText };
+  if (startupText) {
+    appSettings.startupView = { ...mediaFilter.normalize(appSettings.startupView), text: startupText };
+    viewUnsaved = true;
+  }
   appSettings.typesTicked = true;
   syncViewPanel();
   persistSettings();
@@ -4302,12 +4307,21 @@ function applyCategorizedFilter() {
   loadCategorizedPool();
 }
 
+// The ticks stay as they were left. At startup they come from the startup source, so that follows them for as
+// long as it is the library being browsed.
+function rememberTicked() {
+  if (!state.categorizedRoot || state.categorizedRoot !== appSettings.startupCategorizedRoot) return;
+  appSettings.startupCategorizedCategoryFilter = [...state.categorizedCategoryFilter];
+  syncStartupSourceSettings();
+}
+
 function toggleCategorizedCategory(name) {
   // Ticking a category is an unambiguous "show me this pool", so outside mix it also leaves geo
   // mode rather than silently changing a filter that is not driving anything. In mix the filter
   // owns half the board already, so the tick stays put and just re-deals.
   if (state.categorizedCategoryFilter.has(name)) state.categorizedCategoryFilter.delete(name);
   else state.categorizedCategoryFilter.add(name);
+  rememberTicked();
   applyCategorizedFilter();
 }
 
@@ -4315,6 +4329,7 @@ function setAllCategorizedCategories(checked) {
   state.categorizedCategoryFilter = checked
     ? new Set(state.categorizedCategories.map(category => category.name))
     : new Set();
+  rememberTicked();
   applyCategorizedFilter();
 }
 
@@ -4341,6 +4356,15 @@ function applyView() {
 function setView(changes) {
   state.view = mediaFilter.change(state.view, changes);
   applyView();
+}
+
+// What the user sets in the View panel is remembered at once. Changes an agent makes through SIV are not: they
+// last as long as the window, and are kept out of what is saved here.
+function changeViewByHand(changes) {
+  appSettings.startupView = mediaFilter.change(mediaFilter.normalize(appSettings.startupView), changes);
+  viewUnsaved = true;
+  setView(changes);
+  persistSettings();
 }
 
 // Turn agent-safe mode on/off. On => blocked categories are stripped from the
@@ -4550,6 +4574,26 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
     toggleFavorite(path);
   });
   gridContextMenu.append(favoriteBtn);
+
+  // Low quality: up here because it is how a bad picture is got rid of for good. Disabled while locked, like
+  // Hide below.
+  const lowQuality = labelsFor(path).mark === LOW_QUALITY_MARK;
+  const pinned = isLocked(path);
+  const lowQualityBtn = document.createElement('button');
+  lowQualityBtn.type = 'button';
+  lowQualityBtn.setAttribute('role', 'menuitem');
+  lowQualityBtn.classList.toggle('current', lowQuality);
+  lowQualityBtn.disabled = pinned;
+  if (pinned) lowQualityBtn.setAttribute('aria-label', 'Mark as low quality — unlock first');
+  const lowQualityLabel = document.createElement('span');
+  lowQualityLabel.textContent = lowQuality ? 'Remove low quality mark' : 'Mark as low quality';
+  lowQualityBtn.append(lowQualityLabel);
+  lowQualityBtn.addEventListener('click', () => {
+    if (isLocked(path)) return;
+    closeGridContextMenu({ restoreFocus: true });
+    setLowQuality(path, !lowQuality);
+  });
+  gridContextMenu.append(lowQualityBtn);
 
   // The user-defined lists, and ONLY when some exist. Optional by design: with none defined the
   // menu carries exactly the one item above, which is the whole feature for most use.
@@ -4799,6 +4843,39 @@ async function setLabelByHand(path, field, value) {
   }
 }
 
+// A mark on the records this window holds: the library's, and the one of a folder or the favorites.
+function applyMark(path, mark) {
+  const known = labelsFor(path);
+  known.mark = mark;
+  const loose = looseIndex.get(path);
+  if (loose) loose.mark = mark;
+  renderCategoriesPanel();
+}
+
+// "Do not show this again", for every viewer and the categorizer. Only a mark: the image keeps its type and
+// level. Taking it off is written down as the user's choice too, or an older category could bring it back.
+async function setLowQuality(path, on) {
+  try {
+    const root = await libraryRootFor(path);
+    if (!root) {
+      if (on) hideImage(path);
+      showToast('Not in a categorized library \u2014 only hidden for now');
+      return;
+    }
+    const previous = labelsFor(path).mark;
+    const before = on
+      ? await window.viewerAPI.setImageLabel(root, path, 'mark', LOW_QUALITY_MARK)
+      : await window.viewerAPI.setImageLabel(root, path, 'mark', '', { value: null, decidedBy: 'hand' });
+    applyMark(path, on ? LOW_QUALITY_MARK : null);
+    const removal = on && state.view.marks === 'hide' ? removeDisplayedImage(path) : null;
+    pushUndo({ type: 'label', path, root, field: 'mark', before, previous, removal });
+    showToast(on ? 'Marked as low quality \u2014 Ctrl+Z to undo' : 'Low quality mark removed');
+  } catch (error) {
+    console.error('Failed to set the low quality mark:', error);
+    showToast(typeof error === 'string' && error ? error : 'Failed to mark the image');
+  }
+}
+
 // Reflect a category change locally so counts and the filter panel update
 // without re-hashing the whole root; the sidecar on disk is the source of
 // truth on the next rescan.
@@ -4965,7 +5042,8 @@ async function runNextUndo() {
   if (entry.type === 'label') {
     try {
       await window.viewerAPI.setImageLabel(entry.root, entry.path, entry.field, '', entry.before);
-      applyLabelByHand(entry.path, entry.field, entry.previous);
+      if (entry.field === 'mark') applyMark(entry.path, entry.previous);
+      else applyLabelByHand(entry.path, entry.field, entry.previous);
       if (entry.removal) restoreRemovedImage(entry.removal);
       showToast('Label put back');
     } catch (error) {
@@ -6013,8 +6091,14 @@ function setShortcutsOpen(open) {
 // ==============================
 // Persist settings
 // ==============================
+// The view is sent only when it was changed in THIS window. Any other save would put this window's older copy
+// over what another window has set since.
+let viewUnsaved = false;
+
 async function persistSettings() {
   if (!startupDone) return;
+  const startupView = viewUnsaved ? appSettings.startupView : null;
+  viewUnsaved = false;
   try {
     await window.viewerAPI.saveSettings({
       folder:            state.folder,
@@ -6046,7 +6130,7 @@ async function persistSettings() {
       startupMultiFolderFilter: appSettings.startupMultiFolderFilter,
       startupCategorizedRoot: appSettings.startupCategorizedRoot,
       startupCategorizedCategoryFilter: appSettings.startupCategorizedCategoryFilter,
-      startupView: appSettings.startupView,
+      startupView,
       typesTicked: appSettings.typesTicked,
       typesKnown: appSettings.typesKnown,
       imageCount:        state.imageCount,
@@ -6074,7 +6158,10 @@ async function persistSettings() {
       secondaryDisplayFolderEnabled: false,
       secondaryDisplayFolder: null,
     });
-  } catch { /* ignore */ }
+  } catch (error) {
+    if (startupView) viewUnsaved = true;
+    console.error('Failed to save the settings:', error);
+  }
 }
 
 async function addStartupSlideshowFolder() {
@@ -6655,12 +6742,10 @@ const btnView = document.getElementById('btn-view');
 const viewPanel = document.getElementById('view-panel');
 const viewControls = mediaViewPanel.create(viewPanel, {
   classes: { row: 'folder-panel-option', select: 'settings-select', group: 'folder-panel-group', title: 'folder-panel-title', preset: 'folder-mode-tab', button: 'folder-panel-btn' },
-  onChange: setView,
-  onSave: async () => {
-    appSettings.startupView = mediaFilter.normalize(state.view);
-    syncViewPanel();
-    await persistSettings();
-    showToast('New windows open with this view');
+  onChange: changeViewByHand,
+  onReset: () => {
+    changeViewByHand(mediaFilter.DEFAULT_VIEW);
+    showToast('View reset to defaults');
   },
 });
 btnView.addEventListener('click', () => setViewPanelOpen(!viewPanel.classList.contains('open')));
@@ -7399,7 +7484,7 @@ armStartupWatchdog();
   else clearStartupOverlay();
 
   startupDone = true;
-  if (typesUnsaved) persistSettings();
+  if (typesUnsaved || viewUnsaved) persistSettings();
   if (shouldAutoStartSlideshow() && state.allImages.length) {
     startSlideshow();
   }

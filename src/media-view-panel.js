@@ -3,7 +3,7 @@
 // The View panel: what is shown, blurred or hidden, set by the rules in media-filter.js. The same file in every
 // viewer project, like that one; each passes in the class names its own styles use.
 globalThis.mediaViewPanel = (() => {
-  const { LEVELS, PRESETS, PEOPLE, normalize, presetOf } = globalThis.mediaFilter;
+  const { LEVELS, PRESETS, PEOPLE, DEFAULT_VIEW, normalize, presetOf } = globalThis.mediaFilter;
 
   const faceLimit = percent => (percent ? `${percent}% of the height` : 'off');
 
@@ -17,9 +17,10 @@ globalThis.mediaViewPanel = (() => {
     ].filter(Boolean).join(' · ');
   }
 
-  // Fills `container`. `onChange` gets the changed part of the view; `onSave` is the "open with this" button.
+  // Fills `container`. `onChange` gets the changed part of the view. A viewer that remembers every change passes
+  // `onReset`, for a "Reset to defaults" button; one that does not passes `onSave`, for "open with this".
   // `canBlur: false` for a viewer that has no way to blur: there, blurred means left out.
-  function create(container, { classes = {}, onChange, onSave, canBlur = true }) {
+  function create(container, { classes = {}, onChange, onSave, onReset, canBlur = true }) {
     const make = (tag, className, text) => {
       const element = document.createElement(tag);
       if (className) element.className = className;
@@ -84,12 +85,19 @@ globalThis.mediaViewPanel = (() => {
     const marks = row(other, 'Low quality and previously pinned', check());
     marks.addEventListener('change', () => onChange({ marks: marks.checked ? 'show' : 'hide' }));
 
-    const save = make('button', classes.button, 'Always open with this view');
-    save.type = 'button';
-    save.addEventListener('click', onSave);
-    container.append(save);
+    const same = (one, other) => JSON.stringify(normalize(one)) === JSON.stringify(normalize(other));
+    const action = (label, run) => {
+      if (!run) return null;
+      const button = make('button', classes.button, label);
+      button.type = 'button';
+      button.addEventListener('click', run);
+      container.append(button);
+      return button;
+    };
+    const save = action('Always open with this view', onSave);
+    const reset = action('Reset to defaults', onReset);
 
-    // `saved` = the view windows open with.
+    // `saved` = the view windows open with; only needed with `onSave`.
     function sync(view, saved) {
       const preset = presetOf(view);
       for (const button of presets.children) {
@@ -108,7 +116,8 @@ globalThis.mediaViewPanel = (() => {
       streamers.checked = view.streamers === 'show';
       text.value = view.text;
       marks.checked = view.marks === 'show';
-      save.disabled = JSON.stringify(normalize(saved)) === JSON.stringify(normalize(view));
+      if (save) save.disabled = same(saved, view);
+      if (reset) reset.disabled = same(DEFAULT_VIEW, view);
     }
     return { sync };
   }

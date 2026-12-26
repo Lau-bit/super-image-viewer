@@ -243,7 +243,7 @@ struct Settings {
     /// machine's choice, not the app's.
     #[serde(default)]
     auto_crop_model: String,
-    /// What is shown, blurred or hidden when a window opens (`media-filter.js` knows its fields). None = Safe.
+    /// What is shown, blurred or hidden when a window opens (`media-filter.js` knows its fields). None = the defaults. Follows every change in the View panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startup_view: Option<serde_json::Value>,
     /// The ticked categories have been carried over to the new types.
@@ -2563,7 +2563,10 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     current.auto_crop_ui = settings.auto_crop_ui;
     current.auto_crop_prefer_ready = settings.auto_crop_prefer_ready;
     current.auto_crop_model = settings.auto_crop_model.trim().to_string();
-    current.startup_view = settings.startup_view;
+    // None = this window has not changed it.
+    if settings.startup_view.is_some() {
+        current.startup_view = settings.startup_view;
+    }
     current.types_ticked = settings.types_ticked;
     current.types_known = settings.types_known;
     save_settings_inner(&app, &current)

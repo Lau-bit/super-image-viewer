@@ -8,6 +8,7 @@ const btnMinimize = document.getElementById('btn-minimize');
 const contextMenu = document.getElementById('context-menu');
 const menuFavorite = document.getElementById('menu-favorite');
 const menuFavoriteLists = document.getElementById('menu-favorite-lists');
+const menuLowQuality = document.getElementById('menu-low-quality');
 const menuCopy = document.getElementById('menu-copy');
 const menuReveal = document.getElementById('menu-reveal');
 const menuMinimize = document.getElementById('menu-minimize');
@@ -397,6 +398,37 @@ menuFavorite.addEventListener('click', () => {
   closeContextMenu();
   toggleFavorite();
 });
+
+// "Do not show this again", as in the grid's menu. The grid notices the mark by itself within seconds. After it is
+// set, the same item puts back what was there; `markBefore` = that, or null.
+let markBefore = null;
+async function toggleLowQuality() {
+  closeContextMenu();
+  if (!currentPath || menuLowQuality.disabled) return;
+  menuLowQuality.disabled = true;
+  try {
+    const root = await window.viewerAPI.findCategorizerRoot(currentPath);
+    if (!root) {
+      showStatus('Not in a categorized library');
+      return;
+    }
+    if (markBefore) {
+      await window.viewerAPI.setImageLabel(root, currentPath, 'mark', '', markBefore);
+      markBefore = null;
+      showStatus('Low quality mark undone');
+    } else {
+      markBefore = await window.viewerAPI.setImageLabel(root, currentPath, 'mark', 'low quality');
+      showStatus('Marked as low quality');
+    }
+    menuLowQuality.textContent = markBefore ? 'Undo low quality mark' : 'Mark as low quality';
+  } catch (error) {
+    console.error('Failed to set the low quality mark:', error);
+    showStatus(typeof error === 'string' && error ? error : 'Could not mark the image');
+  } finally {
+    menuLowQuality.disabled = false;
+  }
+}
+menuLowQuality.addEventListener('click', toggleLowQuality);
 
 menuCopy.addEventListener('click', () => {
   closeContextMenu();
