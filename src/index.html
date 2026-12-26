@@ -47,6 +47,7 @@
           <button type="button" class="folder-mode-tab" data-browse-mode="geo" aria-label="Geo — curated country sets">Geo</button>
           <button type="button" class="folder-mode-tab" data-browse-mode="mix" aria-label="Mix — a country set and the category library on one board, at a ratio you set">Mix</button>
           <button type="button" class="folder-mode-tab" data-browse-mode="alt" aria-label="Alt — whole boards alternating between a country set and the category library">Alt</button>
+          <button type="button" class="folder-mode-tab" data-browse-mode="worlds" aria-label="Worlds — concepts the local model invented, with images for each">Worlds</button>
           <button type="button" class="folder-mode-tab" data-browse-mode="favorites" aria-label="Favorites — images you starred, from any folder or library">&#9733; Favorites</button>
         </div>
         <!-- Cell merging sits directly under the tabs and OUTSIDE every .folder-section, because it
@@ -96,6 +97,7 @@
               <option value="geo">Geo</option>
               <option value="mix">Mix</option>
               <option value="alt">Alt</option>
+              <option value="worlds">Worlds</option>
               <option value="favorites">Favorites</option>
             </select>
           </label>
@@ -112,6 +114,7 @@
               <option value="geo">Geo</option>
               <option value="mix">Mix</option>
               <option value="alt">Alt</option>
+              <option value="worlds">Worlds</option>
               <option value="favorites">Favorites</option>
             </select>
           </label>
@@ -134,6 +137,28 @@
             <button type="button" id="categories-select-all">All</button>
             <button type="button" id="categories-select-none">None</button>
             <button type="button" id="categories-rescan" aria-label="Rescan categorized root">&#x21BB;</button>
+          </div>
+          <!-- Not one of the types: whole boards of one invented world each, between the ordinary boards. -->
+          <div id="worlds-category">
+            <label class="category-checkbox-row">
+              <input type="checkbox" id="worlds-category-check" aria-describedby="worlds-category-detail">
+              <svg class="worlds-category-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="5.5"></circle>
+                <ellipse cx="12" cy="12" rx="11" ry="3.6" transform="rotate(-24 12 12)"></ellipse>
+              </svg>
+              <span class="category-checkbox-name">Worlds</span>
+              <span id="worlds-category-count" class="category-checkbox-count"></span>
+            </label>
+            <div class="worlds-category-more">
+              <span id="worlds-category-detail"></span>
+              <select id="worlds-category-every" class="settings-select" aria-label="How often a board is a world">
+                <option value="2">Every 2nd board</option>
+                <option value="3">Every 3rd board</option>
+                <option value="4">Every 4th board</option>
+                <option value="8">Every 8th board</option>
+              </select>
+              <button type="button" class="folder-panel-btn" id="worlds-category-make">Make one</button>
+            </div>
           </div>
           <div id="categories-list"></div>
         </div>
@@ -172,6 +197,25 @@
           <div id="blend-categories-list"></div>
           <div class="blend-subhead">Geo share — country</div>
           <div id="blend-sets-list"></div>
+        </div>
+        <!-- Worlds: the local model invents a concept and picks images of this library for it. -->
+        <div id="folder-section-worlds" class="folder-section">
+          <div id="worlds-root-row">
+            <span id="worlds-root-name">No root chosen</span>
+            <button type="button" class="folder-panel-btn" id="worlds-root-choose">Choose</button>
+          </div>
+          <div id="worlds-make-row">
+            <input type="text" id="worlds-wish" maxlength="300" placeholder="A wish, or leave empty for a surprise"
+                   aria-label="What the new world should be about, optional" autocomplete="off" spellcheck="false">
+            <select id="worlds-count" class="settings-select" aria-label="How many worlds to make">
+              <option value="1">1</option>
+              <option value="3">3</option>
+              <option value="5">5</option>
+            </select>
+            <button type="button" class="folder-panel-btn" id="worlds-make">Make</button>
+          </div>
+          <div id="worlds-status" class="blend-hint" role="status"></div>
+          <div id="worlds-list"></div>
         </div>
         <!-- Favorites is the one mode whose pool is not a folder or a library: it is whatever has
              been starred, from anywhere on disk. Lists are the optional second axis — the list
@@ -361,6 +405,17 @@
     </label>
   </div>
 
+  <!-- Worlds mode: which world the board shows. Goes away with the rest of the UI (Shift+Q); the panel
+       does not, because the image menu opens it too. -->
+  <button type="button" id="world-caption" hidden></button>
+  <div id="world-panel" role="dialog" aria-labelledby="world-panel-title">
+    <div class="world-panel-header">
+      <h2 id="world-panel-title"></h2>
+      <button type="button" id="world-panel-close" aria-label="Close world details">&#10005;</button>
+    </div>
+    <div id="world-panel-body"></div>
+  </div>
+
   <!-- Image context menu; populated by JS -->
   <div id="grid-context-menu" class="context-menu" role="menu"></div>
 
@@ -401,6 +456,8 @@
           <div class="shortcut-row"><kbd>G</kbd><span>Geo &#8596; Categorized</span></div>
           <div class="shortcut-row"><kbd>M</kbd><span>Mix &#8596; Categorized</span></div>
           <div class="shortcut-row"><kbd>A</kbd><span>Alt &#8596; Categorized</span></div>
+          <div class="shortcut-row"><kbd>W</kbd><span>Worlds &#8596; Categorized</span></div>
+          <div class="shortcut-row"><kbd>I</kbd><span>About the world on the board</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>F</kbd><span>Favorites &#8596; last mode</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>M</kbd><span>Merged cells on / off</span></div>
           <div class="shortcut-row"><kbd>V</kbd><span>View: NSFW levels, people, text</span></div>
@@ -439,6 +496,7 @@
   <script src="board-layout.js"></script>
   <script src="media-filter.js"></script>
   <script src="media-view-panel.js"></script>
+  <script src="worlds.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

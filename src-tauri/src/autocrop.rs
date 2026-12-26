@@ -593,6 +593,16 @@ impl Engine {
     }
 }
 
+/// For the rest of the app (worlds.rs): the model, loaded if it was not and the card has room. The error is a
+/// sentence for the user. Only for something the user asked for: this may load the model.
+pub(crate) fn model_for_a_request(app: &AppHandle) -> Result<String, String> {
+    engine(app)?.gate(app)
+}
+
+pub(crate) fn chat(app: &AppHandle, body: &str) -> Result<String, String> {
+    engine(app)?.chat(body)
+}
+
 /// (busy percent, free MiB), or `None` without an NVIDIA card to ask.
 fn gpu_sample() -> Option<(u64, u64)> {
     let mut command = Command::new("nvidia-smi");

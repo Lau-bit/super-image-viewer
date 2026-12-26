@@ -47,7 +47,6 @@ body {
    the panels: every text here is at least 7:1 on its background, white on the "on" blue 5:1. */
 #titlebar,
 #toolbar {
-  color-scheme: dark;
   --text:       var(--s-text, #f0f0f0);
   --text-muted: var(--s-log, #b8b8b8);
   --border:     var(--s-thumb-hover, #505050);
@@ -314,6 +313,7 @@ body.ui-hidden #startup-loading-overlay {
 #btn-folder.mode-geo,
 #btn-folder.mode-mix,
 #btn-folder.mode-alt,
+#btn-folder.mode-worlds,
 #btn-folder.mode-favorites {
   color: var(--s-text, #fff);
   border-color: var(--accent);
@@ -325,7 +325,7 @@ body.ui-hidden #startup-loading-overlay {
   position: fixed;
   top: calc(var(--titlebar-h) + var(--toolbar-h) - 1px);
   left: 6px;
-  width: min(360px, calc(100vw - 12px));
+  width: min(420px, calc(100vw - 12px));
   /* Runs the full height of the window. This is a transient menu — it is opened, changed and
      dismissed, never left up while viewing — so there is no reason to stop it at an arbitrary
      460px and scroll a five-row category list inside a box while a hundred-odd pixels of empty
@@ -370,7 +370,7 @@ body.ui-hidden #folder-panel {
   padding: 4px 8px;
 }
 
-/* Six tabs share 360px, and "Categorized" is the long one — trim the padding rather than let it
+/* Seven tabs share 420px, and "Categorized" is the long one — trim the padding rather than let it
    ellipsize down to "Categori…". */
 #toolbar #folder-mode-tabs button {
   width: auto;
@@ -378,10 +378,10 @@ body.ui-hidden #folder-panel {
   padding: 4px 5px;
 }
 
-/* Grow from the label's own width, never below it: six tabs at an equal `flex: 1` share would
+/* Grow from the label's own width, never below it: seven tabs at an equal `flex: 1` share would
    squeeze "Categorized" into "Categori…" long before the row is actually full. `wrap` is the
-   backstop if a future mode does overflow the 360px panel — measured 2026-09-03, all six still
-   fit one row at 360px with nothing clipped. */
+   backstop if a future mode does overflow the 420px panel — measured 2026-12-26, all seven still
+   fit one row at 420px with nothing clipped. */
 .folder-mode-tab {
   flex: 1 1 auto;
   overflow: hidden;
@@ -503,6 +503,7 @@ body.ui-hidden #folder-panel {
 #multi-folder-list,
 #categories-list,
 #sets-list,
+#worlds-list,
 #blend-categories-list,
 #blend-sets-list,
 #favorites-list {
@@ -557,6 +558,7 @@ body.ui-hidden #folder-panel {
 
 #categorized-root-row,
 #geo-root-row,
+#worlds-root-row,
 #blend-root-row,
 #categories-panel-bulk {
   display: flex;
@@ -567,6 +569,7 @@ body.ui-hidden #folder-panel {
 
 #categorized-root-name,
 #geo-root-name,
+#worlds-root-name,
 #blend-root-name {
   color: var(--text-muted);
   font-size: 11px;
@@ -1401,6 +1404,7 @@ body.ui-hidden #settings-panel {
 }
 
 #favorites-new-name,
+#worlds-wish,
 .favorites-rename-input {
   flex: 1;
   min-width: 0;
@@ -1415,6 +1419,7 @@ body.ui-hidden #settings-panel {
 }
 
 #favorites-new-name:focus,
+#worlds-wish:focus,
 .favorites-rename-input:focus {
   border-color: var(--accent);
   outline: none;
@@ -1430,14 +1435,15 @@ body.ui-hidden #settings-panel {
   padding: 0 8px 6px;
 }
 
-#favorites-list {
+#favorites-list,
+#worlds-list {
   padding: 0 8px 6px;
 }
 
 /* One row = one scope the pool can be narrowed to: "All favorites" first, then each list. The
    select button takes the width and the two actions stay at their natural size.
 
-   Everything below is scoped under #favorites-list ON PURPOSE. These buttons live inside #toolbar,
+   Everything below is scoped under #folder-panel ON PURPOSE (Favorites and Worlds share it). These buttons live inside #toolbar,
    and `#toolbar button { background: transparent; border: 1px solid var(--border) }` is (1,0,1) —
    it beats any plain class selector, which is why no toolbar toggle in this app shows an "on"
    fill. Drop the ID and the selected row loses its highlight while every row grows a stray box. */
@@ -1447,7 +1453,7 @@ body.ui-hidden #settings-panel {
   gap: 2px;
 }
 
-#favorites-list .favorites-row-select {
+#folder-panel .favorites-row-select {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
@@ -1466,11 +1472,11 @@ body.ui-hidden #settings-panel {
   cursor: pointer;
 }
 
-#favorites-list .favorites-row-select:hover {
+#folder-panel .favorites-row-select:hover {
   background: var(--btn-hover);
 }
 
-#favorites-list .favorites-row.current .favorites-row-select {
+#folder-panel .favorites-row.current .favorites-row-select {
   background: var(--btn-active);
   border-color: var(--accent);
   color: var(--s-text, #fff);
@@ -1492,7 +1498,7 @@ body.ui-hidden #settings-panel {
   color: var(--view-quiet-bright, #dbe6ff);
 }
 
-#favorites-list .favorites-row-action {
+#folder-panel .favorites-row-action {
   flex: 0 0 auto;
   appearance: none;
   background: transparent;
@@ -1505,17 +1511,254 @@ body.ui-hidden #settings-panel {
   cursor: pointer;
 }
 
-#favorites-list .favorites-row-action:hover {
+#folder-panel .favorites-row-action:hover {
   background: var(--btn-hover);
   color: var(--text);
 }
 
 /* Armed delete — one click arms, the next confirms. There is no modal anywhere in this app and a
    list is not worth introducing one, so the button says so itself. */
-#favorites-list .favorites-row-action.armed {
+#folder-panel .favorites-row-action.armed {
   background: #52201f;
   border-color: #8c3a38;
   color: #ffd9d7;
+}
+
+/* ==============================
+   Worlds
+   ============================== */
+/* Worlds among the types of Categorized. Set apart on purpose: a type adds images to the pool, this adds
+   whole boards. */
+#worlds-category {
+  margin: 0 8px 8px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-bg));
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 6px;
+}
+
+#worlds-category.on {
+  background: color-mix(in srgb, var(--accent) 24%, var(--panel-bg));
+  border-color: var(--accent);
+}
+
+#worlds-category .category-checkbox-row {
+  padding: 7px 8px 3px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  background: none;
+}
+
+.worlds-category-icon {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+}
+
+.worlds-category-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 7px 29px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+#worlds-category-detail {
+  flex: 1;
+  min-width: 0;
+}
+
+#worlds-category-every {
+  flex: 0 0 auto;
+}
+
+#worlds-category .folder-panel-btn {
+  margin: 0;
+}
+
+#worlds-category [hidden] {
+  display: none;
+}
+
+#worlds-make-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 0 8px 6px;
+}
+
+#worlds-make-row .folder-panel-btn {
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+#worlds-make-row #worlds-count {
+  width: 52px;
+  flex: 0 0 auto;
+}
+
+#worlds-status {
+  padding: 0 8px 6px;
+}
+
+#world-caption {
+  position: fixed;
+  left: 10px;
+  bottom: 10px;
+  z-index: 150;
+  max-width: min(560px, calc(100vw - 20px));
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+#world-caption strong {
+  flex: 0 0 auto;
+}
+
+#world-caption span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+#world-caption:hover {
+  background: var(--btn-hover);
+}
+
+#world-caption[hidden],
+body.app-starting #world-caption,
+body.ui-hidden #world-caption {
+  display: none;
+}
+
+#world-panel {
+  display: none;
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--toolbar-h));
+  right: 0;
+  bottom: 0;
+  width: min(400px, 100vw);
+  z-index: 250;
+  flex-direction: column;
+  background: var(--panel-bg);
+  border-left: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#world-panel.open {
+  display: flex;
+}
+
+body.ui-hidden #world-panel {
+  top: 0;
+}
+
+.world-panel-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 10px 0 16px;
+}
+
+#world-panel-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.25;
+}
+
+#world-panel-close {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+#world-panel-close:hover {
+  background: var(--btn-hover);
+  color: var(--text);
+}
+
+#world-panel-body {
+  padding: 0 16px 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--btn-active) transparent;
+  user-select: text;
+}
+
+#world-panel p {
+  margin: 4px 0 8px;
+}
+
+#world-panel .world-tagline {
+  color: var(--text-muted);
+}
+
+#world-panel .world-role {
+  font-size: 14px;
+}
+
+#world-panel h3 {
+  margin: 14px 0 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+#world-panel dl {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 0;
+}
+
+#world-panel dt {
+  color: var(--text-muted);
+}
+
+#world-panel dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.world-pictures {
+  margin: 0;
+  padding-left: 22px;
+}
+
+.world-pictures li {
+  margin-bottom: 6px;
+}
+
+.world-pictures li.current {
+  color: var(--mode-current);
+}
+
+.world-pictures small {
+  display: block;
+  color: var(--text-muted);
 }
 
 /* ==============================

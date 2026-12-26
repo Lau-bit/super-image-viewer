@@ -7,6 +7,7 @@ Super Image Viewer is a Tauri desktop app for browsing image folders as randomiz
 - Display 4 to 99 images at once in a responsive grid.
 - Random and recent display modes.
 - Empty slots for visual spacing.
+- Worlds: the local model invents a strange concept, looks for images in the categorized library that fit it, and writes what each one is in that world. Folder panel > Worlds, `W`, or right-click > Make a world from this image. `I`, the caption on the board, or right-click > About this world shows everything known about it. Ticked as a category in Categorized, every 2nd to 8th board is one world's. Uses the ticked types and what View shows; needs LM Studio, and Image Categorizer's search index beside the library.
 - Tall cells: a portrait image takes two grid positions, one above the other, wherever that shows more of it than one cell would (a screenshot counts by what auto-crop leaves of it). On by default; the folder panel turns it off.
 - Slideshow mode with configurable interval.
 - Separate startup folder and slideshow options for the first and second app windows.
@@ -25,6 +26,8 @@ Super Image Viewer is a Tauri desktop app for browsing image folders as randomiz
 - `src-tauri/src/lib.rs` - native commands, persisted settings, multi-window creation, and Windows corner handling.
 - `src-tauri/src/autocrop.rs` - finds the UI on each image through LM Studio: cache, queue, and when the model may be loaded.
 - `src-tauri/src/ui_boxes.rs` - turns the model's answer into pixel-exact boxes.
+- `src-tauri/src/worlds.rs` - makes the worlds (invent, find, choose) and keeps them in `worlds.json` in the app data folder. Its prompts are the `worlds_*.txt` files beside it.
+- `src/worlds.js` - Worlds mode: the tab, the caption and the details panel.
 - `src/autocrop.js` - picks the cut for a given cell shape.
 - `src/board-layout.js` - where the merged, tall and wide cells of a board go (`node --test tools/board-layout.test.mjs`).
 - `src-tauri/src/image_shape.rs` - reads image sizes, for the tall and wide cells.

@@ -33,6 +33,14 @@ window.viewerAPI = {
   // Veto images as geo-set members. Does not recategorize them — see the Rust doc comment.
   excludeFromGeoSets: (root, paths) => invoke('exclude_from_geo_sets', { root, paths }),
   getGeoExcludedPaths: (root) => invoke('get_geo_excluded_paths', { root }),
+  // Worlds (src-tauri/src/worlds.rs): concepts the local model invents, with images of this library.
+  worldsLoad: (root) => invoke('worlds_load', { root }),
+  // Resolves to the new ids when all are made; the rejection is a sentence for the user.
+  worldsMake: (request) => invoke('worlds_make', { request }),
+  worldsStop: () => invoke('worlds_stop'),
+  worldsDelete: (id) => invoke('worlds_delete', { id }),
+  onWorldsProgress: (callback) => listen('worlds-progress', event => callback(event.payload)),
+  onWorldsChanged: (callback) => listen('worlds-changed', () => callback()),
   // Favorites — a GLOBAL, path-keyed collection stored beside settings.json, not a sidecar in a
   // library root: an image is favorited from whatever board is up, and multi-folder mode has no
   // root to write one into. Every mutator returns the whole store back, so the frontend never has

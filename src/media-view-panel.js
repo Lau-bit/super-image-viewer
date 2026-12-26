@@ -82,7 +82,7 @@ globalThis.mediaViewPanel = (() => {
     const other = group('Other');
     const text = row(other, 'Text in the picture', select([['any', 'Any amount'], ['low', 'Little'], ['high', 'A lot']]));
     text.addEventListener('change', () => onChange({ text: text.value }));
-    const marks = row(other, 'Low quality and previously pinned', check());
+    const marks = row(other, 'Low quality, blank and previously pinned', check());
     marks.addEventListener('change', () => onChange({ marks: marks.checked ? 'show' : 'hide' }));
 
     const same = (one, other) => JSON.stringify(normalize(one)) === JSON.stringify(normalize(other));

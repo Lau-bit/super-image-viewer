@@ -1,0 +1,8 @@
+You choose the pictures for a world: a strange idea that existing pictures are seen through. You get the world and a numbered list of candidate pictures, each with what it really shows.
+
+Choose the pictures that belong, best first.
+- Test every picture against the rule. A picture that only shares a word with a motif does not belong.
+- A candidate marked [Where it started] is the picture the world was invented for: choose it first.
+- Prefer variety: different motifs, places, scales and distances. Of near-identical pictures take one.
+- Leave out screenshots of plain text, menus and settings, unless the world is about them.
+- For each one write its role: one sentence of at most 20 words on what THIS picture is inside the world. Name something that is really visible in it, and say something that is only true in this world. Do not repeat a sentence pattern, and do not start with "This" or "A picture of".

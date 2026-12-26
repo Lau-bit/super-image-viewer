@@ -50,9 +50,25 @@ test('a face found where nobody is in focus does not hide a picture', () => {
 });
 
 test('streamers have a switch of their own', () => {
-  const streamer = image({ people: 'background', face: 14, streamer: true });
+  const streamer = image({ people: 'background', face: 0, streamer: true });
   assert.equal(decide(streamer, view({ people: 'focus' })), 'show');
   assert.equal(decide(streamer, view({ streamers: 'hide' })), 'hide');
+});
+
+test('a people level set by hand goes before the size of a face', () => {
+  const nobodyInFocus = view({ people: 'focus' });
+  const big = { people: 'active', face: 40 };
+  assert.equal(decide(image(big), nobodyInFocus), 'hide');
+  assert.equal(decide(image({ ...big, peopleByHand: true }), nobodyInFocus), 'show');
+  assert.equal(decide(image({ people: 'in_focus', face: 0, peopleByHand: true }), nobodyInFocus), 'hide');
+});
+
+test('someone else in focus beside a streamer hides the picture', () => {
+  const nobodyInFocus = view({ people: 'focus' });
+  const beside = label => decide(image({ streamer: true, ...label }), nobodyInFocus);
+  assert.equal(beside({ people: 'in_focus', face: 14.2 }), 'hide', 'soldier in the shade');
+  assert.equal(beside({ people: 'active', face: 20.3 }), 'hide', 'soldier talking to the camera');
+  assert.equal(beside({ people: 'active', face: 0 }), 'show', 'people without a face, far away');
 });
 
 test('the filters are the same for every type', () => {

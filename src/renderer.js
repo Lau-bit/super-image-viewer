@@ -63,6 +63,8 @@ const MAX_WIDE_CELLS = 4;
 // image-categorizer app (the user created this exact category name there).
 const PREVIOUSLY_PINNED_CATEGORY = 'Previously pinned';
 const LOW_QUALITY_MARK = 'low quality';
+// Set by the categorizer on pictures with nothing in them.
+const BLANK_MARK = 'blank';
 const LOCKED_IMAGES_STORAGE_KEY = 'superImageViewer.lockedImages';
 
 function clamp(value, min, max) {
@@ -78,7 +80,8 @@ const state = {
   // 'multi' = pick folders. Every other mode browses ONE categorized root off the same scan and
   // differs only in what fills the board: the category filter, a curated country set, both blended
   // per board ('mix'), or both taking turns a whole board at a time ('alt').
-  browseMode: 'multi',    // 'multi' | 'categorized' | 'geo' | 'mix' | 'alt'
+  // 'worlds' fills it with one invented world's pictures (worlds.js).
+  browseMode: 'multi',    // 'multi' | 'categorized' | 'geo' | 'mix' | 'alt' | 'worlds' | 'favorites'
   viewedBrowseMode: 'multi',
   multiFolders: [],
   multiFolderFilter: new Set(),
@@ -331,6 +334,7 @@ const folderSectionMulti = document.getElementById('folder-section-multi');
 const folderSectionCategorized = document.getElementById('folder-section-categorized');
 const folderSectionGeo   = document.getElementById('folder-section-geo');
 const folderSectionBlend = document.getElementById('folder-section-blend');
+const folderSectionWorlds = document.getElementById('folder-section-worlds');
 const folderSectionFavorites = document.getElementById('folder-section-favorites');
 const favoritesListEl    = document.getElementById('favorites-list');
 const favoritesHintEl    = document.getElementById('favorites-hint');
@@ -601,14 +605,6 @@ function pickChronoFrom(images, n, offset, exclude = null) {
   return list.slice(0, n).map(img => img.path);
 }
 
-function pickRandom(n, exclude = null) {
-  return pickRandomFrom(state.allImages, n, exclude);
-}
-
-function pickChrono(n, offset, exclude = null) {
-  return pickChronoFrom(state.allImages, n, offset, exclude);
-}
-
 // Split `n` image slots between the two sides. This is the whole of what the two ratio sliders do
 // — everything else about mix/alt is bookkeeping to keep the two pools distinguishable inside one
 // `allImages`. Mix divides a board; Alt hands the whole board to one side and lets the ratio
@@ -694,7 +690,9 @@ function pickBlendPaths(n, exclude, chronoOffset) {
 // Locked images are reserved at their saved positions first, kept out of the random/chrono pick so
 // they never appear twice, and everything else fills in around them — so a refresh reshuffles the
 // board but never a locked cell.
-function drawBoard(chronoOffset = state.chronoOffset) {
+function drawBoard(chronoOffset = state.chronoOffset, worldId = worldMode.boardId) {
+  worldId = usableBoardWorld(worldId);
+  const source = boardSource(worldId);
   const count    = state.imageCount;
   const { cols, rows } = gridDimensions(count);
   const blocks   = rollMergeBlocks(count);
@@ -725,13 +723,13 @@ function drawBoard(chronoOffset = state.chronoOffset) {
   const paths = usesBlendPool()
     ? pickBlendPaths(freshImgN, lockedPaths, chronoOffset)
     : state.displayMode === 'random'
-      ? pickRandom(freshImgN, lockedPaths)
-      : pickChrono(freshImgN, chronoOffset, lockedPaths);
+      ? pickRandomFrom(source, freshImgN, lockedPaths)
+      : pickChronoFrom(source, freshImgN, worldId ? 0 : chronoOffset, lockedPaths);
 
   const maxTalls = state.tallCells === 'off' ? 0 : BoardLayout.maxTalls(cols, rows, count, blocks);
   const maxWides = state.wideCells ? Math.max(must.wide, 1 + Math.floor(Math.random() * state.wideCells)) : 0;
   const spares = maxTalls || maxWides
-    ? pickEvenlyFrom(state.allImages, SPARE_SHAPES, new Set([...lockedPaths, ...paths]))
+    ? pickEvenlyFrom(source, SPARE_SHAPES, new Set([...lockedPaths, ...paths]))
     : [];
   return {
     count, cols, rows, blocks, empties, paths, spares, maxTalls, maxWides, chronoOffset,
@@ -739,7 +737,10 @@ function drawBoard(chronoOffset = state.chronoOffset) {
     portraitsWanted: Math.min(portraitsWanted(), maxTalls),
     portraits: null,
     locked: [...lockedPaths],
-    pool: state.allImages,
+    pool: source,
+    // To notice that the pool was exchanged before the board is up.
+    drawnFrom: state.allImages,
+    worldId,
   };
 }
 
@@ -963,6 +964,8 @@ function pushHistory(slots, chronoOffset) {
 // board that happens to have a country set loaded beside it — stamping that set would put a
 // country name over a board with none of its images on it.
 function boardSetId() {
+  if (state.browseMode === 'worlds') return worldMode.poolId;
+  if (state.browseMode === 'categorized') return worldMode.boardId;
   if (state.browseMode === 'alt' && !altBoardIsGeo()) return null;
   return state.categorizedSetId;
 }
@@ -975,6 +978,7 @@ function restoreEntry(entry, options = {}) {
   state.displayedLayout = entry.layout || null;
   state.chronoOffset   = entry.chronoOffset;
   // Replaying an older board puts an older country back on screen; the labels must follow it back.
+  worldMode.boardId = entry.setId ?? null;
   setDisplayedSet(entry.setId ?? null);
   renderGrid(state.displayedSlots, options);
 }
@@ -991,6 +995,12 @@ function setDisplayedSet(setId) {
 function syncDisplayedSetLabels() {
   renderFolderButton();
   if (usesGeoSets()) folderNameEl.textContent = categorizedPoolLabel();
+  if (state.browseMode === 'worlds') folderNameEl.textContent = worldPoolLabel(displayedWorld());
+  if (state.browseMode === 'categorized') {
+    folderNameEl.textContent = displayedWorld() ? worldPoolLabel(displayedWorld()) : categorizedPoolLabel();
+  }
+  syncWorldCaption();
+  renderWorldsPanel();
   renderSetsPanel();
 }
 
@@ -1011,6 +1021,7 @@ function startupSourceLabel() {
   if (!appSettings.startupCategorizedRoot) return 'No categorized root set';
   const root = baseName(appSettings.startupCategorizedRoot);
   if (appSettings.startupBrowseMode === 'geo') return `${root} · geo`;
+  if (appSettings.startupBrowseMode === 'worlds') return `${root} · worlds`;
   if (usesBlendPool(appSettings.startupBrowseMode)) {
     const mode = appSettings.startupBrowseMode;
     return `${root} · ${mode} ${blendRatio(mode)}% geo`;
@@ -1106,7 +1117,7 @@ async function loadAutoSlideshowSource() {
     await enterFavoritesMode();
     return;
   }
-  if (['categorized', 'geo', 'mix', 'alt'].includes(appSettings.autoSlideshowSource)) {
+  if (['categorized', 'geo', 'mix', 'alt', 'worlds'].includes(appSettings.autoSlideshowSource)) {
     await loadAutoSlideshowCategorizedSource(appSettings.autoSlideshowSource);
     return;
   }
@@ -1955,6 +1966,8 @@ function openFloatingImage(cell) {
 // ==============================
 function nextChronoOffset() {
   if (state.displayMode !== 'chrono') return state.chronoOffset;
+  // A world between two pages took nothing from them.
+  if (state.browseMode === 'categorized' && worldMode.boardId) return state.chronoOffset;
   // Step by the board actually on screen, not by `imageCount`: merging makes those differ, and a
   // page step that assumed the unmerged size would skip past images nobody ever saw. Merged boards
   // vary, so this is the best available answer rather than an exact one — it can only overlap or
@@ -1967,7 +1980,7 @@ function nextChronoOffset() {
   // that same set until it had evicted all real history. Past the last page,
   // wrap to the newest instead: chrono is the only mode that can run out, and
   // a slideshow that loops beats one that freezes.
-  return next >= state.allImages.length ? 0 : next;
+  return next >= boardSource(null).length ? 0 : next;
 }
 
 function buildNextSlideshowPlan() {
@@ -1977,12 +1990,13 @@ function buildNextSlideshowPlan() {
       slots: overlayLocks([...entry.slots]),
       layout: entry.layout || null,
       chronoOffset: entry.chronoOffset,
+      worldId: entry.setId ?? null,
       fromHistory: true,
     };
   }
 
   const chronoOffset = nextChronoOffset();
-  return { draw: drawBoard(chronoOffset), chronoOffset, fromHistory: false };
+  return { draw: drawBoard(chronoOffset, nextBoardWorld()), chronoOffset, fromHistory: false };
 }
 
 // The layout is rolled here, a whole preload ahead of the swap, and carried to the swap with its
@@ -1990,7 +2004,7 @@ function buildNextSlideshowPlan() {
 async function completePlan(plan) {
   if (!plan.draw) return plan;
   if (!isReadyToCompose(plan.draw)) await prepareDraw(plan.draw);
-  return { ...composeBoard(plan.draw), chronoOffset: plan.chronoOffset, fromHistory: false };
+  return { ...composeBoard(plan.draw), chronoOffset: plan.chronoOffset, worldId: plan.draw.worldId, fromHistory: false };
 }
 
 function preloadImage(path, keepAlive) {
@@ -2035,7 +2049,7 @@ function clearSlideshowPreload() {
 // model. Not where country sets rotate: planning moves the pool on to the next country, which must
 // not happen while this one is being looked at.
 function preparesNextBoardEarly() {
-  return appSettings.autoCropUi && !usesGeoSets();
+  return appSettings.autoCropUi && !usesGeoSets() && state.browseMode !== 'worlds';
 }
 
 function startSlideshowPreload() {
@@ -2098,6 +2112,7 @@ function takeSlideshowPreloadPlan() {
 
 function showPreparedBoard(plan) {
   claimBoard();
+  noteBoard(plan.worldId ?? null, true);
   state.chronoOffset = plan.chronoOffset;
   state.displayedSlots = [...plan.slots];
   state.displayedLayout = plan.layout || null;
@@ -2124,7 +2139,7 @@ function refresh(options = {}) {
   // count or the zoom must not teleport you somewhere else.
   if (options.rotate) rotateSetIfActive();
   if (!state.allImages.length) return;
-  const draw = drawBoard();
+  const draw = drawBoard(state.chronoOffset, options.rotate ? nextBoardWorld() : options.worldId ?? worldMode.boardId);
   const ticket = ++boardTicket;
   if (isReadyToCompose(draw)) {
     shownTicket = ticket;
@@ -2134,7 +2149,7 @@ function refresh(options = {}) {
   pendingBoard = prepareDraw(draw).then(() => {
     if (ticket <= shownTicket) return;
     // The pool changed under it: draw again from what is there now.
-    if (draw.pool !== state.allImages) return refresh({ ...options, rotate: false });
+    if (draw.drawnFrom !== state.allImages) return refresh({ ...options, rotate: false, worldId: draw.worldId, isNew: options.rotate || options.isNew });
     shownTicket = ticket;
     showDrawnBoard(draw, options);
   }).catch(error => console.error('Building the board failed:', error));
@@ -2142,6 +2157,7 @@ function refresh(options = {}) {
 
 function showDrawnBoard(draw, options) {
   const { slots, layout } = composeBoard(draw);
+  noteBoard(draw.worldId, options.rotate || options.isNew);
   state.displayedSlots = slots;
   state.displayedLayout = layout;
   renderGrid(slots, options);
@@ -2165,6 +2181,7 @@ function navigateBack() {
 
 // The country an arrow landed on, for the live region. Only where a set is showing.
 function navSetSuffix() {
+  if (displayedWorld()) return ` — ${displayedWorld().name}`;
   if (!usesGeoSets()) return '';
   const set = displayedCategorizedSet();
   return set ? ` — ${set.country || set.title}` : '';
@@ -2447,7 +2464,7 @@ function fileKey(path) {
   return String(path || '').toLocaleLowerCase();
 }
 
-const BROWSE_MODES = ['multi', 'categorized', 'geo', 'mix', 'alt', 'favorites'];
+const BROWSE_MODES = ['multi', 'categorized', 'geo', 'mix', 'alt', 'worlds', 'favorites'];
 
 function normalizeBrowseMode(mode) {
   return BROWSE_MODES.includes(mode) ? mode : 'multi';
@@ -2478,6 +2495,7 @@ function browseModeLabel(mode) {
   if (mode === 'geo') return 'Geo';
   if (mode === 'mix') return 'Mix';
   if (mode === 'alt') return 'Alt';
+  if (mode === 'worlds') return 'Worlds';
   return 'Categorized';
 }
 
@@ -2601,8 +2619,10 @@ function renderFolderButton() {
         ? (state.categorizedRoot ? baseName(state.categorizedRoot) : null)
         : state.setCountry);
     label = country ? `${prefix}: ${country}` : prefix;
+  } else if (state.browseMode === 'worlds') {
+    label = displayedWorld()?.name || 'Worlds';
   } else {
-    label = state.categorizedRoot ? baseName(state.categorizedRoot) : 'Categorized';
+    label = displayedWorld()?.name || (state.categorizedRoot ? baseName(state.categorizedRoot) : 'Categorized');
   }
 
   folderButtonLabel.textContent = label;
@@ -2611,6 +2631,7 @@ function renderFolderButton() {
   btnFolder.classList.toggle('mode-geo', state.browseMode === 'geo');
   btnFolder.classList.toggle('mode-mix', state.browseMode === 'mix');
   btnFolder.classList.toggle('mode-alt', state.browseMode === 'alt');
+  btnFolder.classList.toggle('mode-worlds', state.browseMode === 'worlds');
   btnFolder.classList.toggle('mode-favorites', state.browseMode === 'favorites');
   const ratio = usesBlendPool() ? ` — ${blendRatio()}% geo` : '';
   btnFolder.setAttribute(
@@ -2629,12 +2650,14 @@ function renderFolderPanelSections() {
   folderSectionCategorized.classList.toggle('visible', state.viewedBrowseMode === 'categorized');
   folderSectionGeo.classList.toggle('visible', state.viewedBrowseMode === 'geo');
   folderSectionBlend.classList.toggle('visible', usesBlendPool(state.viewedBrowseMode));
+  folderSectionWorlds.classList.toggle('visible', state.viewedBrowseMode === 'worlds');
   folderSectionFavorites.classList.toggle('visible', state.viewedBrowseMode === 'favorites');
   // Categorized and Geo each own a list that Mix/Alt also show. Both render into the tab being
   // VIEWED and only that one, so switching tabs repopulates rather than paying for two copies of
   // a 53-row country list on every board.
   renderCategoriesPanel();
   renderSetsPanel();
+  renderWorldsPanel();
   renderFavoritesPanel();
   syncBlendControls();
 }
@@ -2651,6 +2674,10 @@ async function switchBrowseMode(mode) {
   }
   if (mode === 'geo') {
     await enterGeoMode();
+    return;
+  }
+  if (mode === 'worlds') {
+    await enterWorldsMode();
     return;
   }
   if (mode === 'favorites') {
@@ -2685,10 +2712,12 @@ function syncEmptyState() {
   document.body.classList.toggle('no-folder', empty);
   const unticked = empty && state.browseMode === 'categorized' && hasCategorizedScan();
   const filtered = empty && (state.browseMode === 'multi' || state.browseMode === 'favorites') && state.looseImages.length > 0;
-  emptyStateText.textContent = unticked ? 'No images are both ticked and allowed by View'
+  const worldless = empty && state.browseMode === 'worlds' && hasCategorizedScan();
+  emptyStateText.textContent = worldless ? (worldMode.list.length ? 'View hides every image of this world' : 'No worlds yet')
+    : unticked ? 'No images are both ticked and allowed by View'
     : filtered ? 'View hides every image here'
     : 'Add a folder to display images';
-  btnOpenEmpty.textContent = unticked ? 'Choose Categories' : filtered ? 'Open View' : 'Add Folder';
+  btnOpenEmpty.textContent = worldless ? 'Open Worlds' : unticked ? 'Choose Categories' : filtered ? 'Open View' : 'Add Folder';
 }
 
 function loadImagePool(images, label, mode, folder = null) {
@@ -2706,7 +2735,9 @@ function loadImagePool(images, label, mode, folder = null) {
   state.viewedBrowseMode = mode;
   state.chronoOffset = 0;
   // History is what remembers which country each board showed; dropping it drops those stamps too.
-  state.displayedSetId = usesGeoSets(mode) ? boardSetId() : null;
+  startCategorizedBoards();
+  state.displayedSetId = usesGeoSets(mode) || mode === 'worlds' ? boardSetId() : null;
+  syncWorldCaption();
   hist.stack = [];
   hist.pos = -1;
   // Undo entries splice back into this pool by index — they mean nothing once
@@ -3312,6 +3343,7 @@ function categoriesListContainer() {
 }
 
 function renderCategoriesPanel() {
+  syncWorldsCategory();
   const container = categoriesListContainer();
   container.textContent = '';
   if (!state.categorizedCategories.length) {
@@ -3396,6 +3428,7 @@ function drawNextSet() {
 // value of rotating in the first place. Only fires where a set drives the grid — in Categorized
 // the pool belongs to the category filter and nothing may take it over.
 function rotateSetIfActive() {
+  if (state.browseMode === 'worlds') return rotateWorld();
   if (!usesGeoSets() || state.setMode === 'off') return false;
   // Alt advances its alternation here — this is the one call every "new board" path already makes
   // before generating slots, so the counter and the board it labels can never disagree. A board
@@ -3890,7 +3923,7 @@ function categorizedFilteredImages(mode = state.browseMode) {
   // Mix and Alt hold both, and the caller that installs this pool must also install the matching
   // `geoSidePaths` — go through `applyBlendPool`/`buildBlendPool` rather than this.
   if (usesBlendPool(mode)) return buildBlendPool(activeCategorizedSet()).images;
-  return state.categorizedImages.filter(inCategoryFilter);
+  return withWorldMembers(state.categorizedImages.filter(inCategoryFilter));
 }
 
 // A country set keeps its members whatever they are filed under, except for the categories that have
@@ -4029,7 +4062,7 @@ async function enterCategorizedMode(
 ) {
   // Geo (and the geo half of mix) has nothing to show part-way through: its sets resolve member
   // hashes through the cache this scan writes, so a partial pool would resolve to nothing.
-  if (usesGeoSets(targetMode)) eager = false;
+  if (usesGeoSets(targetMode) || targetMode === 'worlds') eager = false;
   if (!root) {
     loadImagePool([], 'No categorized root', targetMode);
     renderCategorizedRootRow();
@@ -4104,6 +4137,11 @@ async function enterCategorizedMode(
       // Only now: sets resolve member hashes through the cache this scan just wrote, so loading
       // them any earlier would resolve nothing and drop every set as empty.
       await loadCategorizedSets();
+      await loadWorlds();
+      if (targetMode === 'worlds') {
+        applyWorldsPool();
+        return true;
+      }
       if (targetMode === 'geo') {
         applyGeoPool();
         return true;
@@ -4190,6 +4228,7 @@ function applyLabelChanges({ categories, changed, unlabelled, types, cameFrom })
       const isShown = inCategoryFilter(image);
       if (wasShown && !isShown) leaving.add(image.path);
       if (!wasShown && isShown) joining.push(image);
+      if (worldMode.extras.has(image.path) && !mayShowInSet(image)) leaving.add(image.path);
     } else if (usesCategorizedRoot() && !mayShowInSet(image)) {
       leaving.add(image.path);
     }
@@ -4290,7 +4329,7 @@ function loadCategorizedPool() {
   renderSetsPanel();
   const filtered = categorizedFilteredImages('categorized');
   loadImagePool(filtered, categorizedPoolLabel('categorized'), 'categorized');
-  const selected = [...state.categorizedCategoryFilter];
+  const selected = [...(worldMode.ticked && worldMode.list.length ? ['Worlds'] : []), ...state.categorizedCategoryFilter];
   announce(selected.length
     ? `Showing ${selected.join(', ')} — ${filtered.length} images`
     : 'No categories selected');
@@ -4329,6 +4368,8 @@ function setAllCategorizedCategories(checked) {
   state.categorizedCategoryFilter = checked
     ? new Set(state.categorizedCategories.map(category => category.name))
     : new Set();
+  // In Mix and Alt the list has no Worlds in it.
+  if (!usesBlendPool(state.viewedBrowseMode)) worldMode.ticked = checked;
   rememberTicked();
   applyCategorizedFilter();
 }
@@ -4339,6 +4380,8 @@ function applyView() {
   syncViewPanel();
   if (state.browseMode === 'geo') {
     applyGeoPool();
+  } else if (state.browseMode === 'worlds') {
+    applyWorldsPool();
   } else if (usesBlendPool()) {
     renderCategoriesPanel();
     applyBlendPool();
@@ -4595,6 +4638,19 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   });
   gridContextMenu.append(lowQualityBtn);
 
+  // Only to be seen while marked images are shown: the way back for a picture taken for blank.
+  if (labelsFor(path).mark === BLANK_MARK) {
+    const notBlankBtn = document.createElement('button');
+    notBlankBtn.type = 'button';
+    notBlankBtn.setAttribute('role', 'menuitem');
+    notBlankBtn.textContent = 'Not blank \u2014 always show';
+    notBlankBtn.addEventListener('click', () => {
+      closeGridContextMenu({ restoreFocus: true });
+      setLowQuality(path, false);
+    });
+    gridContextMenu.append(notBlankBtn);
+  }
+
   // The user-defined lists, and ONLY when some exist. Optional by design: with none defined the
   // menu carries exactly the one item above, which is the whole feature for most use.
   if (state.favoriteLists.length) {
@@ -4647,6 +4703,26 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   favoriteSeparator.className = 'context-menu-separator';
   favoriteSeparator.setAttribute('role', 'separator');
   gridContextMenu.append(favoriteSeparator);
+
+  // Worlds: what this image is in the world on the board, and a new world that starts from it.
+  const beforeWorlds = gridContextMenu.childElementCount;
+  appendWorldMenu(path, (label, run) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitem');
+    btn.append(Object.assign(document.createElement('span'), { textContent: label }));
+    btn.addEventListener('click', () => {
+      closeGridContextMenu({ restoreFocus: true });
+      run();
+    });
+    gridContextMenu.append(btn);
+  });
+  if (gridContextMenu.childElementCount > beforeWorlds) {
+    const worldSeparator = document.createElement('div');
+    worldSeparator.className = 'context-menu-separator';
+    worldSeparator.setAttribute('role', 'separator');
+    gridContextMenu.append(worldSeparator);
+  }
 
   // Copy — puts the image's pixels on the clipboard. Second, above everything that alters what
   // the board or the library holds, for the same reason: it changes nothing.
@@ -4735,6 +4811,7 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
     gridContextMenu.append(separator);
 
     appendLevelChoices(path);
+    appendPeopleChoices(path);
     const title = document.createElement('div');
     title.className = 'context-menu-title';
     title.textContent = state.types.length ? 'Set type' : 'Move to category';
@@ -4781,7 +4858,8 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   if (focusMenu) favoriteBtn.focus({ preventScroll: true });
 }
 
-function appendMenuChoice(label, isCurrent, choose) {
+// `settled` = choosing the current one again would change nothing.
+function appendMenuChoice(label, isCurrent, choose, settled = isCurrent) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.setAttribute('role', 'menuitem');
@@ -4793,7 +4871,7 @@ function appendMenuChoice(label, isCurrent, choose) {
   btn.append(name, mark);
   btn.addEventListener('click', () => {
     closeGridContextMenu({ restoreFocus: true });
-    if (!isCurrent) choose();
+    if (!settled) choose();
   });
   gridContextMenu.append(btn);
 }
@@ -4815,15 +4893,31 @@ const fieldOf = field => (field === 'type' ? 'category' : field);
 
 // Put a label on the record this window holds, and take the image off the board if the view or the ticked
 // types no longer have a place for it. Returns what undoing the removal needs.
-function applyLabelByHand(path, field, value) {
+// How much people matter in the picture, which View > People goes by.
+function appendPeopleChoices(path) {
+  const title = document.createElement('div');
+  title.className = 'context-menu-title';
+  title.textContent = 'People';
+  gridContextMenu.append(title);
+  const { people: current, peopleByHand } = labelsFor(path);
+  for (const [key, label] of mediaFilter.PEOPLE_LEVELS) {
+    appendMenuChoice(label, key === current, () => setLabelByHand(path, 'people', key),
+      // Confirming what the model said counts: from then on a big face no longer speaks against it.
+      key === current && !!peopleByHand);
+  }
+}
+
+function applyLabelByHand(path, field, value, byHand = true) {
   const image = categorizedImageFor(path);
   if (!image) return null;
   if (field === 'type') applyLocalCategoryChange(path, value);
   else image[field] = value;
+  if (field === 'people') image.peopleByHand = byHand;
   renderCategoriesPanel();
   refreshVeils();
   refreshAccessibleNames();
-  const leaves = labelDecidesPool(path) ? !inCategoryFilter(image) : !mayShowInSet(image);
+  // A world's picture may be of a type that is not ticked; only View decides about that one.
+  const leaves = labelDecidesPool(path) && !worldMode.extras.has(path) ? !inCategoryFilter(image) : !mayShowInSet(image);
   return leaves && appSettings.instantFilterCategorized ? removeDisplayedImage(path) : null;
 }
 
@@ -4835,8 +4929,10 @@ async function setLabelByHand(path, field, value) {
     const before = await window.viewerAPI.setImageLabel(root, path, field, value);
     const removal = applyLabelByHand(path, field, value);
     pushUndo({ type: 'label', path, root, field, before, previous, removal });
-    const label = field === 'type' ? value : mediaFilter.LEVELS.find(([key]) => key === value)[1];
-    showToast(removal ? `Set to ${label} — hidden` : `Set to ${label}`);
+    const names = field === 'people' ? mediaFilter.PEOPLE_LEVELS : mediaFilter.LEVELS;
+    const label = field === 'type' ? value : names.find(([key]) => key === value)[1];
+    const said = field === 'people' ? `People: ${label}` : `Set to ${label}`;
+    showToast(removal ? `${said} — hidden` : said);
   } catch (error) {
     console.error('Failed to set the label:', error);
     showToast(typeof error === 'string' && error ? error : 'Failed to set the label');
@@ -4869,7 +4965,7 @@ async function setLowQuality(path, on) {
     applyMark(path, on ? LOW_QUALITY_MARK : null);
     const removal = on && state.view.marks === 'hide' ? removeDisplayedImage(path) : null;
     pushUndo({ type: 'label', path, root, field: 'mark', before, previous, removal });
-    showToast(on ? 'Marked as low quality \u2014 Ctrl+Z to undo' : 'Low quality mark removed');
+    showToast(on ? 'Marked as low quality \u2014 Ctrl+Z to undo' : previous === BLANK_MARK ? 'No longer marked as blank' : 'Low quality mark removed');
   } catch (error) {
     console.error('Failed to set the low quality mark:', error);
     showToast(typeof error === 'string' && error ? error : 'Failed to mark the image');
@@ -4937,15 +5033,16 @@ function restoreToHistory(hits, path) {
 // Pick a fresh image from the current pool that isn't already on screen.
 // `index` is the slot it goes into: a tall or a wide cell gets another image of its shape where one is known.
 function pickReplacementImage(shownPaths, index) {
+  const source = boardSource();
   const layout = state.displayedLayout;
   const shape = BoardLayout.shapeAt(layout, index);
   if (shape === 'tall' || shape === 'wide') {
     const cellAspect = boardCellAspect(layout.cols, layout.rows);
-    const fitting = state.allImages
+    const fitting = source
       .filter(({ path }) => !shownPaths.has(path) && imageShapes.has(path) && bigCellFor(path, cellAspect) === shape);
     if (fitting.length) return fitting[Math.floor(Math.random() * fitting.length)].path;
   }
-  return pickRandom(1, shownPaths)[0] || null;
+  return pickRandomFrom(source, 1, shownPaths)[0] || null;
 }
 
 // Drop `path` from the session pool and swap its on-screen slot for a new
@@ -5043,7 +5140,7 @@ async function runNextUndo() {
     try {
       await window.viewerAPI.setImageLabel(entry.root, entry.path, entry.field, '', entry.before);
       if (entry.field === 'mark') applyMark(entry.path, entry.previous);
-      else applyLabelByHand(entry.path, entry.field, entry.previous);
+      else applyLabelByHand(entry.path, entry.field, entry.previous, entry.before.decidedBy === 'hand');
       if (entry.removal) restoreRemovedImage(entry.removal);
       showToast('Label put back');
     } catch (error) {
@@ -5861,7 +5958,7 @@ function requestVisibleAutoCrops() {
 // next sitting is half a day away.
 async function onAutocropSitting(minutes) {
   if (!appSettings.autoCropUi || await window.viewerAPI.getWindowLabel() !== 'main') return;
-  const images = usesGeoSets()
+  const images = usesGeoSets() || state.browseMode === 'worlds'
     ? [...state.allImages, ...state.categorizedImages.filter(inCategoryFilter)]
     : state.allImages;
   const paths = [...new Set(images.map(image => image.path))];
@@ -6115,6 +6212,9 @@ async function persistSettings() {
       // Which favorites list the pool is narrowed to. The favorites themselves live in their own
       // file — this is only the view onto them.
       favoritesList:     state.favoritesList,
+      worldId:           worldMode.only,
+      worldsTicked:      worldMode.ticked,
+      worldsEvery:       worldMode.every,
       mixGeoRatio:       state.mixRatio,
       altGeoRatio:       state.altRatio,
       // Merging is a layout layer, not a source, so it persists on its own axis and stays put
@@ -6302,7 +6402,7 @@ btnFolder.addEventListener('click', e => {
   setFolderPanelOpen(!folderPanel.classList.contains('open'));
 });
 btnOpenEmpty.addEventListener('click', e => {
-  if (state.browseMode === 'categorized' && hasCategorizedScan()) {
+  if (['categorized', 'worlds'].includes(state.browseMode) && hasCategorizedScan()) {
     e.stopPropagation();
     setFolderPanelOpen(true);
   } else if (!state.allImages.length && state.looseImages.length && ['multi', 'favorites'].includes(state.browseMode)) {
@@ -6879,6 +6979,18 @@ document.addEventListener('keydown', e => {
     return;
   }
 
+  // W — flip between the categorized library and worlds; I — about the world on the board
+  if ((e.key === 'w' || e.key === 'W') && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    toggleCategorizedRootMode('worlds');
+    return;
+  }
+  if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    toggleWorldPanel();
+    return;
+  }
+
   // Shift+F — flip between the favorites pool and the mode you came from. Tested before plain F
   // so the chord isn't swallowed, exactly as Shift+M is tested before M.
   if ((e.key === 'F' || e.key === 'f') && e.shiftKey && !e.ctrlKey && !e.metaKey) {
@@ -6909,6 +7021,7 @@ document.addEventListener('keydown', e => {
       closeGridContextMenu({ restoreFocus: true });
       return;
     }
+    if (worldPanelOpen()) { closeWorldPanel(); return; }
     if (slideshowTimerPopoverOpen()) {
       closeSlideshowTimerPopover({ restoreFocus: true });
       return;
@@ -7020,7 +7133,7 @@ function withoutBlockedLevels(view) {
 }
 
 window.SIV = {
-  version: '1.11',
+  version: '1.13',
 
   // --- introspection ---
   // Levels, whatever the image is filed under.
@@ -7057,6 +7170,15 @@ window.SIV = {
         country: state.setCountry,
         setsAvailable: state.categorizedSets.length,
         showing: set ? { id: set.id, title: set.title, country: set.country, sources: set.sources } : null,
+      },
+      // Worlds mode: the world on the board, and the one it stays in (null = any).
+      worlds: {
+        total: worldMode.list.length,
+        only: worldMode.only,
+        // As a category of Categorized.
+        category: { ticked: worldMode.ticked, every: worldMode.every },
+        making: { ...worldMode.progress },
+        showing: worldSummary(displayedWorld()),
       },
       // How a mix board is split. `geoTiles`/`categorizedTiles` are what the next board will deal,
       // not a count of what is on screen (locks and a short set both move that).
@@ -7134,10 +7256,12 @@ window.SIV = {
         path,
         filename: baseName(path),
         category: usesCategorizedRoot() ? categoryForPath(path) : null,
+        worldRole: isVeiled(path) ? null : displayedWorld()?.pictures.find(one => one.path === path)?.role || null,
         favorite: isFavorite(path),
         favoriteLists: [...favoriteListsFor(path)],
         blurred: isVeiled(path),
         level: mediaFilter.levelOf(labelsFor(path)),
+        people: labelsFor(path).people || null,
         ocr: isVeiled(path) ? '' : ocrTextCache.get(path) || '',
         name: accessibleImageName(cell, path),
         rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
@@ -7181,6 +7305,27 @@ window.SIV = {
     selectSetScope(country ? 'country' : 'any', country, target);
     return this.getState();
   },
+
+  // --- worlds: concepts the local model invented, with a set of images each ---
+  worlds: () => worldMode.list.map(worldSummary),
+  // null = any world. Enters worlds mode.
+  async setWorld(id = null) {
+    await switchBrowseMode('worlds');
+    if (id && !worldById(id)) throw new Error(`Unknown world: ${id}`);
+    selectWorld(id);
+    await pendingBoard;
+    return this.getState().worlds;
+  },
+  // Worlds as a category of Categorized: every how many boards is one world's. Enters Categorized.
+  async setWorldsCategory(ticked, every = worldMode.every) {
+    if ([2, 3, 4, 8].includes(every)) worldMode.every = every;
+    if (!hasCategorizedScan()) await enterCategorizedMode();
+    setWorldsTicked(!!ticked);
+    await pendingBoard;
+    return this.getState().worlds;
+  },
+  // Asks the local model, 15 to 30 seconds per world. Resolves to the new ids.
+  makeWorlds: ({ wish = '', count = 1, fromImage = null } = {}) => makeWorlds({ wish, count, fromImage }),
 
   // The tile split for a mixed board: 0 = all categorized, 100 = all geo. Rounded to the same 5%
   // steps the slider uses. Only meaningful in mix mode, but settable from anywhere.
@@ -7336,6 +7481,9 @@ armStartupWatchdog();
     state.favoritesList = typeof s.favoritesList === 'string' && s.favoritesList.trim()
       ? s.favoritesList
       : null;
+    worldMode.only = s.worldId || null;
+    worldMode.ticked = !!s.worldsTicked;
+    worldMode.every = [2, 3, 4, 8].includes(s.worldsEvery) ? s.worldsEvery : 4;
     // A file from before the choice had a plain on or off.
     state.tallCells = TALL_CELL_CHOICES.includes(s.tallCells) ? s.tallCells : s.tallPortraits === false ? 'off' : '1';
     state.wideCells = clamp(s.wideCells ?? 2, 0, MAX_WIDE_CELLS);
@@ -7357,7 +7505,7 @@ armStartupWatchdog();
     appSettings.firstAutoOpenSlideshow = !!(s.firstAutoOpenSlideshow || s.autoOpenSlideshow);
     appSettings.secondaryAutoOpenSlideshow = !!s.secondaryAutoOpenSlideshow;
     const loadedStartupBrowseMode = normalizeBrowseMode(s.startupBrowseMode);
-    const loadedAutoSource = ['folders', 'categorized', 'geo', 'mix', 'alt'].includes(s.autoSlideshowSource)
+    const loadedAutoSource = ['folders', 'categorized', 'geo', 'mix', 'alt', 'worlds'].includes(s.autoSlideshowSource)
       ? s.autoSlideshowSource
       : autoSlideshowSourceForMode(loadedStartupBrowseMode);
     appSettings.autoSlideshowSource = loadedStartupBrowseMode === 'multi'
@@ -7453,6 +7601,8 @@ armStartupWatchdog();
           await enterMultiMode();
         } else if (state.browseMode === 'geo' && state.categorizedRoot) {
           await enterGeoMode();
+        } else if (state.browseMode === 'worlds' && state.categorizedRoot) {
+          await enterWorldsMode();
         } else if (usesBlendPool() && state.categorizedRoot) {
           await enterBlendMode(state.browseMode);
         } else if (state.browseMode === 'categorized' && state.categorizedRoot) {

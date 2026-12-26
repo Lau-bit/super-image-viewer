@@ -6,6 +6,7 @@ mod sidecar_lock;
 mod sitting;
 mod ui_boxes;
 mod view_log;
+mod worlds;
 
 use sidecar_lock::SidecarLock;
 
@@ -148,6 +149,12 @@ struct Settings {
     /// so the unset value has to be the whole collection rather than nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     favorites_list: Option<String>,
+    /// The one world Worlds mode stays in. `None` = a new board is another world.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    world_id: Option<String>,
+    /// Worlds ticked as a category in Categorized, and that every how many boards is one of them.
+    worlds_ticked: bool,
+    worlds_every: u32,
     /// Mix mode's tile split: the percentage of each board drawn from the country set, the rest
     /// from the category filter. 0 = all categorized, 100 = all geo. It is a *board* ratio, not a
     /// pool weight — the two pools never merge, because a curated sixteen dropped into a
@@ -323,6 +330,9 @@ impl Default for Settings {
             categorized_set_mode: None,
             categorized_set_country: None,
             favorites_list: None,
+            world_id: None,
+            worlds_ticked: false,
+            worlds_every: 4,
             mix_geo_ratio: 50,
             alt_geo_ratio: 50,
             merge_cells_enabled: false,
@@ -2493,7 +2503,7 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     current.secondary_display_folder_enabled = settings.secondary_display_folder_enabled;
     current.secondary_display_folder = settings.secondary_display_folder;
     current.browse_mode = match settings.browse_mode.as_str() {
-        "multi" | "categorized" | "geo" | "mix" | "alt" | "favorites" => settings.browse_mode,
+        "multi" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites" => settings.browse_mode,
         _ => "multi".to_string(),
     };
     current.multi_folders = settings.multi_folders;
@@ -2511,6 +2521,9 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
         .favorites_list
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty());
+    current.worlds_ticked = settings.worlds_ticked;
+    current.worlds_every = settings.worlds_every.clamp(2, 8);
+    current.world_id = settings.world_id.filter(|id| !id.is_empty());
     current.mix_geo_ratio = settings.mix_geo_ratio.min(100);
     current.alt_geo_ratio = settings.alt_geo_ratio.min(100);
     current.merge_cells_enabled = settings.merge_cells_enabled;
@@ -2519,7 +2532,7 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     current.tall_cells = settings.tall_cells;
     current.wide_cells = settings.wide_cells.min(4);
     current.startup_browse_mode = match settings.startup_browse_mode.as_str() {
-        "multi" | "categorized" | "geo" | "mix" | "alt" | "favorites" => {
+        "multi" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites" => {
             settings.startup_browse_mode
         }
         _ => "multi".to_string(),
@@ -2553,7 +2566,7 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     current.first_auto_open_slideshow = settings.first_auto_open_slideshow;
     current.secondary_auto_open_slideshow = settings.secondary_auto_open_slideshow;
     current.auto_slideshow_source = match settings.auto_slideshow_source.as_str() {
-        "folders" | "categorized" | "geo" | "mix" | "alt" | "favorites" => {
+        "folders" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites" => {
             settings.auto_slideshow_source
         }
         _ => "folders".to_string(),
@@ -3137,6 +3150,11 @@ pub fn run() {
             autocrop::autocrop_precut,
             autocrop::autocrop_stop,
             autocrop::autocrop_status,
+            worlds::worlds_load,
+            worlds::worlds_make,
+            worlds::worlds_stop,
+            worlds::worlds_progress,
+            worlds::worlds_delete,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
