@@ -12,12 +12,17 @@ const AutoCrop = (() => {
   // less than half of the picture for; a panel or a control bar nearly always goes.
   const SOFT_COST = 0.4;
   const HARD_COST = 0.85;
+  // A video laid over the picture (a webcam, a second view) goes only while that costs less than this.
+  const INSET_COST = 0.25;
   // Between equal cuts, prefer the one nearest the middle of the picture.
   const OFF_CENTRE_COST = 0.03;
   // Losing what has to stay visible costs more than half of the picture.
   const KEEP_COST = 0.6;
   // Room left around it, as a share of its own size.
   const KEEP_MARGIN = 0.15;
+  // In an ordinary cell only a face this high (percent of the image) and this certain moves the cut.
+  const FACE_LEAST = 8;
+  const FACE_SURE = 0.6;
 
   const overlaps = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
   const unique = values => [...new Set(values)];
@@ -31,7 +36,20 @@ const AutoCrop = (() => {
     return w > h * aspect ? [h * aspect, h] : [w, w / aspect];
   }
 
-  // crop:   { w, h, frame, hard, soft } in source pixels.
+  // What it costs to leave these boxes visible. Hard ones add up. Widgets and insets together cost no more
+  // than one widget does: a map full of pins is still a map, and hiding every pin left an empty corner.
+  function uiCost(boxes, rect) {
+    let hard = 0;
+    let light = 0;
+    for (const { box, cost } of boxes) {
+      if (!overlaps(box, rect)) continue;
+      if (cost === HARD_COST) hard += cost;
+      else light = Math.max(light, cost);
+    }
+    return hard + light;
+  }
+
+  // crop:   { w, h, frame, hard, soft, inset, text } in source pixels; the last two may be missing.
   // aspect: width / height of the shape when the image fills it; 0 when it is fitted inside.
   // keep:   a box in source pixels that should stay visible (a face), or null.
   // Returns { rect: [l, t, r, b], x, y }: the cut, and the object-position (percent) that keeps
@@ -42,6 +60,7 @@ const AutoCrop = (() => {
     const boxes = [
       ...crop.hard.map(box => ({ box, cost: HARD_COST })),
       ...crop.soft.map(box => ({ box, cost: SOFT_COST })),
+      ...(crop.inset || []).map(box => ({ box, cost: INSET_COST })),
     ];
     const lefts   = unique([frame[0], ...boxes.map(b => b.box[2])]);
     const tops    = unique([frame[1], ...boxes.map(b => b.box[3])]);
@@ -71,13 +90,13 @@ const AutoCrop = (() => {
         if (best && kept <= best.score) continue;
         // Where the visible part sits when it is pulled towards the middle of the picture.
         const vx = place(l, r, vw, cx, wanted?.[0], wanted?.[2]);
-        const vy = place(t, b, vh, cy, wanted?.[1], wanted?.[3]);
+        const vy = pastCaptions(crop.text, place(t, b, vh, cy, wanted?.[1], wanted?.[3]), t, b, vh, wanted);
         let score = kept
           - OFF_CENTRE_COST * (Math.abs(vx + vw / 2 - cx) / (frame[2] - frame[0])
             + Math.abs(vy + vh / 2 - cy) / (frame[3] - frame[1]));
         // Judged on the whole cut, not only its visible part: dragging the image inside its cell
         // must not bring the UI back.
-        for (const { box, cost } of boxes) if (overlaps(box, rect)) score -= cost;
+        score -= uiCost(boxes, rect);
         if (wanted) score -= KEEP_COST * (1 - shareInside(wanted, [vx, vy, vx + vw, vy + vh]));
         if (!best || score > best.score) {
           best = {
@@ -90,6 +109,28 @@ const AutoCrop = (() => {
       }
     }
     return best ? { rect: best.rect, x: best.x, y: best.y } : { rect: frame, x: 50, y: 50 };
+  }
+
+  // A window whose top or bottom edge runs through a caption moves the shortest way to have all of it or none,
+  // as long as what has to stay visible does.
+  function pastCaptions(captions, start, from, to, size, wanted) {
+    const fits = at => at >= from && at <= to - size && (!wanted || (at <= wanted[1] && at + size >= wanted[3]));
+    const cuts = at => (captions || []).some(([, t, , b]) => [at, at + size].some(edge => edge > t + 1 && edge < b - 1));
+    if (!cuts(start)) return start;
+    const ways = captions.flatMap(([, t, , b]) => [t, b, t - size, b - size]).filter(at => fits(at) && !cuts(at));
+    return ways.reduce((best, at) => (best === null || Math.abs(at - start) < Math.abs(best - start) ? at : best), null) ?? start;
+  }
+
+  // The face to keep in view, as a box in source pixels, or null. `face` is [left, top, width, height] in
+  // percent of the image. One on something that is cut away, or outside the picture, is not what it is about.
+  function faceToKeep(crop, face, sure, plain) {
+    if (!face || (plain && (face[3] < FACE_LEAST || !(sure >= FACE_SURE)))) return null;
+    const [x, y, w, h] = face.map((v, i) => (v / 100) * (i % 2 ? crop.h : crop.w));
+    const box = [x, y, x + w, y + h];
+    const middle = [x + w / 2, y + h / 2, x + w / 2 + 1, y + h / 2 + 1];
+    if (!overlaps(middle, crop.frame)) return null;
+    const covered = [...crop.hard, ...crop.soft, ...(crop.inset || [])].some(ui => shareInside(box, ui) > 0.5);
+    return covered ? null : box;
   }
 
   function inside(box, frame) {
@@ -128,7 +169,15 @@ const AutoCrop = (() => {
       return Math.round(side < 2 ? v + pad : v - pad);
     });
     const within = boxes => boxes.map(box => inside(box, frame)).filter(Boolean);
-    return { w: crop.w, h: crop.h, frame, hard: within(crop.hard), soft: within(crop.soft) };
+    return {
+      w: crop.w,
+      h: crop.h,
+      frame,
+      hard: within(crop.hard),
+      soft: within(crop.soft),
+      inset: within(crop.inset || []),
+      text: within(crop.text || []),
+    };
   }
 
   // The CSS value showing `rect` of a w x h image.
@@ -137,5 +186,5 @@ const AutoCrop = (() => {
     return `inset(${pct(rect[1], h)} ${pct(w - rect[2], w)} ${pct(h - rect[3], h)} ${pct(rect[0], w)})`;
   }
 
-  return { solve, whole, portraitPart, viewBox };
+  return { solve, whole, portraitPart, faceToKeep, viewBox };
 })();

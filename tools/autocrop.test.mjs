@@ -66,3 +66,35 @@ test('a wide picture, a small inset or nearly the whole frame is no upright part
   const upright = AutoCrop.whole(900, 1600);
   assert.equal(AutoCrop.portraitPart(upright, [0, 0, 1000, 1000]), null);
 });
+
+test('many widgets together cost no more than one, and one alone still goes', () => {
+  const pin = (x, y) => [x, y, x + 60, y + 60];
+  const pins = [pin(300, 300), pin(700, 800), pin(960, 500), pin(1300, 250), pin(1600, 850)];
+  assert.deepEqual(AutoCrop.solve({ ...video, soft: pins }, 1.25).rect, video.frame);
+  const one = { ...video, soft: [[1500, 800, 1886, 1080]] };
+  assert.ok(AutoCrop.solve(one, 1.25).rect[2] <= 1500);
+});
+
+test('an inset goes while that costs under a quarter of the picture', () => {
+  const kept = right => AutoCrop.solve({ ...AutoCrop.whole(1000, 1000), inset: [[right, 0, 1000, 1000]] }, 0).rect;
+  assert.equal(kept(800)[2], 800);
+  assert.equal(kept(700)[2], 1000);
+});
+
+test('a cut goes round a caption, not through it', () => {
+  const upright = { w: 1000, h: 2000, frame: [0, 0, 1000, 2000], hard: [], soft: [], text: [[100, 1350, 900, 1450]] };
+  assert.deepEqual(shown(upright, 1.25), [0, 550, 1000, 1350]);
+  // Unless a face needs the room.
+  const [, t, , b] = shown(upright, 1.25, [400, 1000, 600, 1300]);
+  assert.ok(t <= 1000 && b >= 1300);
+});
+
+test('an ordinary cell follows a large, certain face that is part of the picture', () => {
+  const crop = { ...video, inset: [[1400, 100, 1800, 500]] };
+  assert.ok(AutoCrop.faceToKeep(crop, [40, 20, 10, 20], 0.8, true));
+  assert.equal(AutoCrop.faceToKeep(crop, [40, 20, 10, 20], 0.4, true), null);
+  assert.equal(AutoCrop.faceToKeep(crop, [40, 20, 3, 5], 0.8, true), null);
+  assert.ok(AutoCrop.faceToKeep(crop, [40, 20, 3, 5], 0.4, false), 'the big cells take any face');
+  assert.equal(AutoCrop.faceToKeep(crop, [78, 15, 10, 20], 0.9, false), null, 'the webcam');
+  assert.equal(AutoCrop.faceToKeep(crop, null, null, true), null);
+});

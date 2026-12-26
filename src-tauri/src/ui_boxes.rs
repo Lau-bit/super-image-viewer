@@ -35,6 +35,8 @@ pub struct Answer {
 #[derive(Debug, Deserialize)]
 pub struct Item {
     pub kind: String,
+    #[serde(default)]
+    pub what: String,
     #[serde(rename = "box")]
     pub area: Box4,
 }
@@ -50,11 +52,24 @@ pub struct Crop {
     pub hard: Vec<Box4>,
     /// Small widgets inside the frame. Worth hiding, but not at the price of most of the picture.
     pub soft: Vec<Box4>,
+    /// Videos laid over the picture, such as a streamer's webcam. Cut away only while that is cheap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inset: Vec<Box4>,
+    /// Captions in a picture whose margins were cut off. Shown whole or not at all, where there is a choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text: Vec<Box4>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Weight {
+    Hard,
+    Soft,
+    Inset,
 }
 
 struct Obstacle {
     area: Box4,
-    soft: bool,
+    weight: Weight,
 }
 
 pub fn parse(text: &str) -> Option<Answer> {
@@ -78,22 +93,39 @@ pub fn refine(img: &RgbImage, answer: &Answer) -> Option<Crop> {
         .filter_map(|item| obstacle(img, item, picture))
         .collect();
     obstacles.extend(unlisted_title_bar(img, answer));
-    if obstacles.is_empty() {
-        return None;
-    }
 
-    let frame = trim(img, &obstacles, picture);
-    let (mut hard, mut soft) = (Vec::new(), Vec::new());
-    for o in &obstacles {
-        let cut = intersect(o.area, frame);
-        if cut[2] > cut[0] && cut[3] > cut[1] {
-            if o.soft { &mut soft } else { &mut hard }.push(cut);
-        }
-    }
-    if frame == [0, 0, w, h] && hard.is_empty() && soft.is_empty() {
+    // Without any UI there is no strip to look behind, and black at an edge is more often a dark scene.
+    let trimmed = if obstacles.is_empty() { without_black_bars(img) } else { trim(img, &obstacles, picture) };
+    let captions: Vec<Box4> = answer.items.iter().filter(|item| is_caption(item)).filter_map(|item| to_pixels(item.area, w, h)).collect();
+    let inner = picture.and_then(|picture| without_margins(img, trimmed, picture, &captions));
+    let frame = inner.unwrap_or(trimmed);
+    let within = |b: Box4| Some(intersect(b, frame)).filter(|b| b[2] > b[0] && b[3] > b[1]);
+    let of = |weight: Weight| -> Vec<Box4> {
+        obstacles.iter().filter(|o| o.weight == weight).filter_map(|o| within(o.area)).collect()
+    };
+    let (hard, soft, inset) = (of(Weight::Hard), of(Weight::Soft), of(Weight::Inset));
+    if frame == [0, 0, w, h] && hard.is_empty() && soft.is_empty() && inset.is_empty() {
         return None;
     }
-    Some(Crop { w, h, frame, hard, soft })
+    let text = if inner.is_some() { captions.into_iter().filter_map(within).collect() } else { Vec::new() };
+    Some(Crop { w, h, frame, hard, soft, inset, text })
+}
+
+/// A video over the video. A map in a corner is an ordinary widget.
+fn is_inset(item: &Item) -> bool {
+    let what = item.what.to_lowercase().replace('-', " ");
+    !what.contains("logo") && ["picture in picture", "webcam", "facecam", "streamer"].iter().any(|name| what.contains(name))
+}
+
+/// Words to read along the picture, not a logo or a speedometer.
+fn is_caption(item: &Item) -> bool {
+    let what = item.what.to_lowercase();
+    let [l, t, r, b] = item.area;
+    item.kind == "footage"
+        && b - t <= 250
+        && r - l > b - t
+        && ["subtitle", "caption", "title", "text"].iter().any(|name| what.contains(name))
+        && !["watermark", "logo", "hud"].iter().any(|name| what.contains(name))
 }
 
 fn obstacle(img: &RgbImage, item: &Item, picture: Option<Box4>) -> Option<Obstacle> {
@@ -153,7 +185,13 @@ fn obstacle(img: &RgbImage, item: &Item, picture: Option<Box4>) -> Option<Obstac
     let small = area(px) * 50 < w as i64 * h as i64;
     Some(Obstacle {
         area: intersect(out, [0, 0, w, h]),
-        soft: item.kind == "widget" || (item.kind == "controls" && small),
+        weight: if is_inset(item) {
+            Weight::Inset
+        } else if item.kind == "widget" || (item.kind == "controls" && small) {
+            Weight::Soft
+        } else {
+            Weight::Hard
+        },
     })
 }
 
@@ -168,7 +206,7 @@ fn unlisted_title_bar(img: &RgbImage, answer: &Answer) -> Option<Obstacle> {
     let strip = to_pixels([0, 0, 1000, top], w, h)?;
     let bottom = snap(img, true, strip[BOTTOM], 0, w, 1)?;
     let area = [0, 0, w, bottom];
-    mostly_one_colour(img, area).then_some(Obstacle { area, soft: false })
+    mostly_one_colour(img, area).then_some(Obstacle { area, weight: Weight::Hard })
 }
 
 fn mostly_one_colour(img: &RgbImage, b: Box4) -> bool {
@@ -380,6 +418,122 @@ fn trim_side(img: &RgbImage, obstacles: &[Obstacle], frame: Box4, side: usize, p
     edge_at(end.min(length - 1))
 }
 
+/// Bars on an image without any UI. Nothing vouches for them here, so they have to be really black, and the
+/// picture has to start along most of its edge: an object or a diagram on black only touches it.
+fn without_black_bars(img: &RgbImage) -> Box4 {
+    let full = [0, 0, img.width() as i32, img.height() as i32];
+    let mut frame = full;
+    // Twice, for the same reason as in `trim`.
+    for _ in 0..2 {
+        for side in [TOP, LEFT, RIGHT, BOTTOM] {
+            let rows = side == TOP || side == BOTTOM;
+            let length = if rows { frame[BOTTOM] - frame[TOP] } else { frame[RIGHT] - frame[LEFT] };
+            // Of the whole image, not of the frame: that is narrower once the first of two bars is gone.
+            let size = if rows { full[BOTTOM] } else { full[RIGHT] };
+            let (_, end) = bar(img, &[], frame, side);
+            if end == 0 || end * 100 > size * 45 || end + 4 >= length {
+                continue;
+            }
+            let line_at = |i: i32| if side == LEFT || side == TOP { frame[side] + i } else { frame[side] - 1 - i };
+            let black = open_pixels(img, &[], frame, rows, line_at(end / 2)).iter().all(|p| p.iter().all(|&v| v <= 12));
+            let line = open_pixels(img, &[], frame, rows, line_at(end + 3));
+            let filled = line.iter().filter(|p| !bar_colour(**p)).count();
+            if black && filled * 4 >= line.len() * 3 {
+                frame[side] = line_at(end + 2) + i32::from(side == RIGHT || side == BOTTOM);
+            }
+        }
+    }
+    // A border line of a few pixels is not worth a cut.
+    if area(frame) * 100 > area(full) * 99 { full } else { frame }
+}
+
+/// Blurred strips, a plain colour or a dimmed page around the picture: neither UI nor an empty bar, so all of
+/// it is still in the frame. The model says where the picture is, and the pixels have to agree that there is
+/// much less to see beside it. `None` = there are no such margins.
+fn without_margins(img: &RgbImage, frame: Box4, picture: Box4, captions: &[Box4]) -> Option<Box4> {
+    let picture = intersect(picture, frame);
+    let (w, h) = (frame[2] - frame[0], frame[3] - frame[1]);
+    if picture[2] - picture[0] < 40 || picture[3] - picture[1] < 40 || area(picture) * 5 >= area(frame) * 4 {
+        return None;
+    }
+    // On both sides of it. A picture against one edge has something else beside it.
+    let gap = [LEFT, TOP, RIGHT, BOTTOM].map(|side| (picture[side] - frame[side]).abs());
+    let sides = gap[LEFT].min(gap[RIGHT]) * 100 > w * 6;
+    let ends = gap[TOP].min(gap[BOTTOM]) * 100 > h * 6;
+    if !sides && !ends {
+        return None;
+    }
+    let seen = detail(img, picture)?;
+    let [l, t, r, b] = frame;
+    let around = [[l, t, picture[0] - 6, b], [l, t, r, picture[1] - 6], [picture[2] + 6, t, r, b], [l, picture[3] + 6, r, b]];
+    if around.into_iter().filter_map(|part| detail(img, part)).any(|other| other >= seen * 0.45) {
+        return None;
+    }
+
+    // The model is right to within a few pixels: where no edge can be measured, step inside by as much.
+    let pad = 1 + img.width().max(img.height()) as i32 / 300;
+    let mut inner = picture;
+    let mut edges = 0;
+    for side in [LEFT, TOP, RIGHT, BOTTOM] {
+        let rows = side == TOP || side == BOTTOM;
+        if gap[side] * 100 <= if rows { h } else { w } * 3 {
+            inner[side] = frame[side];
+            continue;
+        }
+        let (from, to) = if rows { (picture[LEFT], picture[RIGHT]) } else { (picture[TOP], picture[BOTTOM]) };
+        let inward = if side == LEFT || side == TOP { 1 } else { -1 };
+        let edge = snap(img, rows, picture[side], from, to, inward);
+        edges += i32::from(edge.is_some_and(|edge| runs_along(img, rows, edge, from, to)));
+        inner[side] = edge.map_or(picture[side] + inward * pad, |edge| edge + inward);
+    }
+    // A subject in front of an empty sky or on black has no straight edge around it.
+    if edges == 0 {
+        return None;
+    }
+    for caption in captions {
+        if area(intersect(*caption, inner)) * 2 >= area(*caption) {
+            let c = intersect(*caption, frame);
+            inner = [inner[0].min(c[0]), inner[1].min(c[1]), inner[2].max(c[2]), inner[3].max(c[3])];
+        }
+    }
+    (area(inner) * 8 >= area([0, 0, img.width() as i32, img.height() as i32])).then_some(inner)
+}
+
+/// Is there a step in most of this line? `snap` is content with a strong one in a part of it, which is what the
+/// side of a round thing looks like.
+fn runs_along(img: &RgbImage, rows: bool, line: i32, from: i32, to: i32) -> bool {
+    let size = if rows { img.height() } else { img.width() } as i32;
+    let (before, after) = ((line - 3).max(0), (line + 3).min(size - 1));
+    let step = ((to - from) / 256).max(1) as usize;
+    let steps: Vec<bool> = (from..to)
+        .step_by(step)
+        .map(|i| {
+            let (a, b) = (pixel(img, rows, before, i), pixel(img, rows, after, i));
+            (0..3).map(|c| (a[c] - b[c]).abs()).sum::<i32>() >= 15
+        })
+        .collect();
+    steps.iter().filter(|&&step| step).count() * 2 >= steps.len()
+}
+
+/// How much there is to see in a part: the mean step in brightness from one pixel to the next.
+fn detail(img: &RgbImage, part: Box4) -> Option<f32> {
+    let (w, h) = (part[2] - part[0], part[3] - part[1]);
+    if w < 4 || h < 4 || area(part) < 2000 {
+        return None;
+    }
+    let grey = |x: i32, y: i32| pixel(img, true, y, x).iter().sum::<i32>();
+    let (across, down) = ((w / 300).max(1), (h / 300).max(1));
+    let (mut sum, mut n) = (0i64, 0i64);
+    for y in (part[1]..part[3] - 1).step_by(down as usize) {
+        for x in (part[0]..part[2] - 1).step_by(across as usize) {
+            let here = grey(x, y);
+            sum += ((here - grey(x + 1, y)).abs() + (here - grey(x, y + 1)).abs()) as i64;
+            n += 1;
+        }
+    }
+    Some(sum as f32 / n as f32)
+}
+
 /// The bar is not perfectly flat (a self-view, a chat bubble in it), but the model says the picture
 /// ends further in and most of what lies between is one empty colour.
 fn trim_to_picture(img: &RgbImage, obstacles: &[Obstacle], frame: Box4, side: usize, picture: Box4) -> i32 {
@@ -544,6 +698,55 @@ mod tests {
             _ => Rgb([0, 0, 0]),
         });
         assert_eq!(refine(&img, &answer(TITLE, "[0,30,1000,1000]")).unwrap().frame, [0, 31, 1920, 1080]);
+    }
+
+    /// An upright picture with strips of `beside` left and right of it, no UI anywhere.
+    fn between(beside: fn(u32, u32) -> Rgb<u8>) -> RgbImage {
+        RgbImage::from_fn(1600, 900, move |x, y| {
+            if (550..1050).contains(&x) { Rgb([150 + (x * 7 % 60) as u8, 130 + (y * 5 % 60) as u8, 70]) } else { beside(x, y) }
+        })
+    }
+
+    #[test]
+    fn soft_strips_beside_the_picture_go_and_busy_ones_stay() {
+        let soft = between(|x, y| Rgb([60 + (x / 40) as u8, 90 + (y / 40) as u8, 120]));
+        let [l, t, r, b] = refine(&soft, &answer("", "[345,0,655,1000]")).unwrap().frame;
+        assert!((550..=554).contains(&l) && (1046..=1050).contains(&r), "{l} {r}");
+        assert_eq!((t, b), (0, 900));
+        let busy = between(|x, y| Rgb([20 + (x * 41 % 90) as u8, 150, 90 + (y * 47 % 90) as u8]));
+        assert_eq!(refine(&busy, &answer("", "[345,0,655,1000]")), None);
+    }
+
+    #[test]
+    fn a_caption_wider_than_the_picture_keeps_its_ends() {
+        let soft = between(|x, y| Rgb([60 + (x / 40) as u8, 90 + (y / 40) as u8, 120]));
+        let caption = r#"{"kind":"footage","what":"video subtitles","box":[300,850,700,910]}"#;
+        let crop = refine(&soft, &answer(caption, "[345,0,655,1000]")).unwrap();
+        assert_eq!((crop.frame[0], crop.frame[2]), (480, 1120));
+        assert_eq!(crop.text, [[480, 765, 1120, 819]]);
+    }
+
+    #[test]
+    fn black_bars_go_without_any_ui_but_an_object_on_black_keeps_its_room() {
+        let bars = between(|_, _| Rgb([0, 0, 0]));
+        assert_eq!(refine(&bars, &answer("", "[0,0,1000,1000]")).unwrap().frame, [552, 0, 1048, 900]);
+        let object = RgbImage::from_fn(1600, 900, |x, y| {
+            if (550..1050).contains(&x) && (300..600).contains(&y) { Rgb([200, 120, 60]) } else { Rgb([0, 0, 0]) }
+        });
+        assert_eq!(refine(&object, &answer("", "[0,0,1000,1000]")), None);
+    }
+
+    #[test]
+    fn a_webcam_over_the_video_is_an_inset_and_a_map_is_not() {
+        let items = format!(
+            r#"{TITLE},{{"kind":"panel","what":"picture-in-picture video","box":[20,40,300,300]}},{{"kind":"widget","what":"map inset","box":[826,760,960,960]}}"#
+        );
+        let mut img = player();
+        for (x, y) in (38..576).flat_map(|x| (43..324).map(move |y| (x, y))) {
+            img.put_pixel(x, y, Rgb([30, 30, 60]));
+        }
+        let crop = refine(&img, &answer(&items, "[17,30,983,1000]")).unwrap();
+        assert_eq!((crop.hard.len(), crop.soft.len(), crop.inset.len()), (0, 1, 1));
     }
 
     #[test]

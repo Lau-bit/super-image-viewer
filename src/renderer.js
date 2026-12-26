@@ -5770,7 +5770,7 @@ function zoomFillGlobals() {
 // path here is the one that existed before.
 const imageCrops = new Map();     // path -> crop, or null for an image with no UI on it
 const wantedCrops = new Set();    // paths this window has asked about
-const imageExtras = new Map();    // path -> { picture, face }: where the main picture and the biggest face are
+const imageExtras = new Map();    // path -> { picture, face, faceSure }: where the main picture and the biggest face are
 const readyImages = new Set();    // paths known to show without UI, in every source
 const imageCuts = new WeakMap();  // img -> { key, w, h, x, y, resting }
 let cropLookup = null;
@@ -5786,17 +5786,16 @@ function shownSize(img) {
   return imageCuts.get(img) || { w: img.naturalWidth, h: img.naturalHeight };
 }
 
-// What to cut for this cell, or null. In a tall cell the upright picture inside a wide one; and in both big
-// cells the face stays in view, because a cut that long and narrow would often go through it.
+// What to cut for this cell, or null. In a tall cell the upright picture inside a wide one. The face stays in
+// view in every cell; an ordinary one moves only for a large and certain face.
 function cellCrop(img, shape) {
   const crop = imageCrop(img);
   const extras = appSettings.autoCropUi && imageExtras.get(img.getAttribute('data-src'));
-  if (!extras || (shape !== 'tall' && shape !== 'wide') || !img.naturalWidth) return { crop, keep: null };
+  if (!extras || !img.naturalWidth) return { crop, keep: null };
   const [w, h] = [img.naturalWidth, img.naturalHeight];
   const all = crop || AutoCrop.whole(w, h);
   const upright = shape === 'tall' ? AutoCrop.portraitPart(all, extras.picture) : null;
-  const [x, y, fw, fh] = (extras.face || []).map((v, i) => (v / 100) * (i % 2 ? h : w));
-  const keep = extras.face ? [x, y, x + fw, y + fh] : null;
+  const keep = AutoCrop.faceToKeep(upright || all, extras.face, extras.faceSure, shape !== 'tall' && shape !== 'wide');
   return { crop: upright || (keep ? all : crop), keep };
 }
 
@@ -5863,10 +5862,14 @@ function setAutoCropPreferReady(enabled) {
 }
 
 // Everything a look-up or a run says about one image.
-function noteCropView({ path, known, crop, picture, face }) {
+function noteCropView({ path, known, crop, picture, face, faceSure }) {
   // A run knows nothing about faces, and an image not looked at yet may still have one.
   const extras = imageExtras.get(path) || {};
-  imageExtras.set(path, { picture: picture || extras.picture || null, face: face || extras.face || null });
+  imageExtras.set(path, {
+    picture: picture || extras.picture || null,
+    face: face || extras.face || null,
+    faceSure: face ? faceSure : extras.faceSure,
+  });
   measuredCuts.delete(path);
   if (known) noteImageCrop(path, crop);
 }

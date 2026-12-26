@@ -126,13 +126,15 @@ pub struct CropView {
     /// The biggest face, as left, top, width and height in percent of the image. Measured by the image
     /// categorizer, so only for images of a library it has gone through.
     face: Option<[f32; 4]>,
+    /// How sure the categorizer's detector was of it, 0 to 1. Below about 0.6 it is often no face.
+    face_sure: Option<f32>,
 }
 
 impl CropView {
     fn new(path: String, known: Option<Known>) -> Self {
         let clean = known.as_ref().is_some_and(|known| known.clean);
         let picture = known.as_ref().and_then(|known| known.picture);
-        CropView { path, known: known.is_some(), clean, picture, face: None, crop: known.and_then(|known| known.crop) }
+        CropView { path, known: known.is_some(), clean, picture, face: None, face_sure: None, crop: known.and_then(|known| known.crop) }
     }
 }
 
@@ -151,9 +153,9 @@ impl Faces {
         Faces(root.and_then(open))
     }
 
-    fn get(&self, key: &str) -> Option<[f32; 4]> {
-        let mut found = self.0.as_ref()?.prepare_cached("SELECT x, y, w, h FROM faces WHERE hash = ?1 AND height > 0").ok()?;
-        found.query_row([key], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])).ok()
+    fn get(&self, key: &str) -> Option<([f32; 4], Option<f32>)> {
+        let mut found = self.0.as_ref()?.prepare_cached("SELECT x, y, w, h, sure FROM faces WHERE hash = ?1 AND height > 0").ok()?;
+        found.query_row([key], |row| Ok(([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?], row.get(4)?))).ok()
     }
 }
 
@@ -308,7 +310,8 @@ impl Engine {
     fn lookup(&self, path: &str, faces: &Faces) -> CropView {
         let key = content_key(path);
         let known = key.as_ref().and_then(|key| lock(&self.cache).known.get(key).cloned());
-        CropView { face: key.and_then(|key| faces.get(&key)), ..CropView::new(path.to_string(), known) }
+        let (face, face_sure) = key.and_then(|key| faces.get(&key)).unzip();
+        CropView { face, face_sure: face_sure.flatten(), ..CropView::new(path.to_string(), known) }
     }
 
     fn work(&self, app: &AppHandle) {
@@ -775,7 +778,7 @@ mod tests {
     #[test]
     fn a_torn_last_line_costs_only_itself() {
         let path = std::env::temp_dir().join(format!("ui-boxes-test-{}.jsonl", std::process::id()));
-        let crop = Some(Crop { w: 10, h: 10, frame: [0, 1, 10, 10], hard: vec![], soft: vec![] });
+        let crop = Some(Crop { w: 10, h: 10, frame: [0, 1, 10, 10], hard: vec![], soft: vec![], inset: vec![], text: vec![] });
         let line = |key: &str, v: u32| {
             serde_json::to_string(&CacheLine { v, key, crop: &crop, path: "p", raw: "{}" }).unwrap()
         };
@@ -809,7 +812,7 @@ mod tests {
              INSERT INTO faces VALUES ('a', 20, 40, 10, 12, 20, 0.9), ('nobody', 0, NULL, NULL, NULL, NULL, NULL);",
         )
         .unwrap();
-        assert_eq!(of().get("a"), Some([40.0, 10.0, 12.0, 20.0]));
+        assert_eq!(of().get("a"), Some(([40.0, 10.0, 12.0, 20.0], Some(0.9))));
         assert_eq!(of().get("nobody"), None);
         assert_eq!(Faces::of(None).get("a"), None);
         drop(db);
