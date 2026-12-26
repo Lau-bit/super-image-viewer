@@ -77,6 +77,7 @@ async function init() {
     // the asset: protocol is a different origin from the page itself.
     img.crossOrigin = 'anonymous';
     img.addEventListener('load', () => window.viewerAPI.viewLogShow(), { once: true });
+    if (await window.viewerAPI.getAssignedImageVeil().catch(() => true)) document.body.classList.add('is-veiled');
     img.src = window.viewerAPI.getFileUrl(currentPath);
     await initFavorites();
   } catch (error) {
@@ -84,6 +85,15 @@ async function init() {
     showError('Failed to load image.');
   }
 }
+
+// Blurred when it was blurred on the grid. Hold B to see it, as there.
+document.addEventListener('keydown', event => {
+  if ((event.key === 'b' || event.key === 'B') && !event.ctrlKey) document.body.classList.add('reveal-held');
+});
+document.addEventListener('keyup', event => {
+  if (event.key === 'b' || event.key === 'B') document.body.classList.remove('reveal-held');
+});
+window.addEventListener('blur', () => document.body.classList.remove('reveal-held'));
 
 function closeWindow() {
   window.viewerAPI.windowClose().catch(() => window.close());

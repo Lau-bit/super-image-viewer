@@ -1984,3 +1984,27 @@ body.no-focus-indicators .grid-cell:focus-within {
 @keyframes toast-hold {
   from, to { opacity: 1; }
 }
+
+/* --- View: what is shown, blurred or hidden ------------------------------------------------ */
+.is-veiled img { filter: blur(32px); }
+body.reveal-held .is-veiled img { filter: none; }
+
+#view-wrapper { flex: none; }
+#view-panel {
+  --btn-bg: transparent;
+  display: none;
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--toolbar-h) - 1px);
+  width: min(340px, calc(100vw - 12px));
+  max-height: calc(100vh - var(--titlebar-h) - var(--toolbar-h) - 8px);
+  overflow-y: auto;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  z-index: 220;
+  padding: 6px 0;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
+}
+#view-panel.open { display: block; }
+body.ui-hidden #view-panel { top: 6px; }
+.media-view-presets { display: flex; flex-wrap: wrap; padding: 0 10px 6px; }
+.media-view-range { display: block; width: calc(100% - 20px); margin: 0 10px 6px; }

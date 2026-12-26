@@ -54,7 +54,27 @@
              is the explanation. It is also the only copy reachable in a narrow window, where the
              toolbar strip scrolls its slider out of sight. -->
         <div class="folder-panel-group" id="merge-panel-group">
-          <div class="folder-panel-title">Cell merging &#8212; any mode</div>
+          <div class="folder-panel-title">Cell sizes &#8212; any mode</div>
+          <label class="folder-panel-option">
+            <span>Tall cells, for portrait images</span>
+            <select id="merge-panel-tall" class="settings-select">
+              <option value="off">Off</option>
+              <option value="auto">When one comes up</option>
+              <option value="1">At least 1</option>
+              <option value="2">At least 2</option>
+              <option value="3">At least 3</option>
+            </select>
+          </label>
+          <label class="folder-panel-option">
+            <span>Wide cells, for wide images</span>
+            <select id="merge-panel-wide" class="settings-select">
+              <option value="0">Off</option>
+              <option value="1">1</option>
+              <option value="2">Up to 2</option>
+              <option value="3">Up to 3</option>
+              <option value="4">Up to 4</option>
+            </select>
+          </label>
           <label class="folder-panel-option" id="merge-panel-toggle-row">
             <span>Merge cells into larger slots</span>
             <input type="checkbox" id="merge-panel-toggle">
@@ -195,6 +215,12 @@
       <input id="merge-ratio-slider" type="range" min="0" max="100" step="5" value="50"
              aria-label="Merged cell propensity" disabled>
       <span class="merge-ratio-value"><span id="merge-ratio-value">50%</span><span class="btn-word" id="merge-ratio-unit" hidden> images</span></span>
+    </div>
+
+    <!-- What is shown, blurred or hidden: NSFW level by level, people, streamers, amount of text -->
+    <div id="view-wrapper">
+      <button id="btn-view" aria-expanded="false" aria-controls="view-panel">View: Safe</button>
+      <div id="view-panel" role="group" aria-label="View"></div>
     </div>
 
     <!-- Display mode -->
@@ -377,6 +403,8 @@
           <div class="shortcut-row"><kbd>A</kbd><span>Alt &#8596; Categorized</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>F</kbd><span>Favorites &#8596; last mode</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>M</kbd><span>Merged cells on / off</span></div>
+          <div class="shortcut-row"><kbd>V</kbd><span>View: NSFW levels, people, text</span></div>
+          <div class="shortcut-row"><kbd>B</kbd><span>Hold to see through the blur</span></div>
           <div class="shortcut-row"><kbd>U</kbd><span>Crop UI out of grid images on / off</span></div>
           <div class="shortcut-row"><kbd>Shift</kbd><kbd>Q</kbd><span>Show / hide the UI</span></div>
           <div class="shortcut-row"><kbd>?</kbd><span>This list</span></div>
@@ -408,6 +436,9 @@
 
   <script src="api.js"></script>
   <script src="autocrop.js"></script>
+  <script src="board-layout.js"></script>
+  <script src="media-filter.js"></script>
+  <script src="media-view-panel.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

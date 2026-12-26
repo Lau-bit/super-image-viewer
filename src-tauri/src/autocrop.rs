@@ -93,11 +93,15 @@ struct Known {
     crop: Option<Crop>,
     /// Shown without UI: it is cut off, or there was none. A page that is nothing but UI is not.
     clean: bool,
+    /// Where the model put the main picture, in thousandths of the image. Rough, but it also finds an
+    /// upright video between blurred strips, which are no UI and so are still in `crop`.
+    picture: Option<[i32; 4]>,
 }
 
 impl Known {
-    fn new(crop: Option<Crop>, has_picture: bool) -> Self {
-        Known { clean: crop.is_some() || has_picture, crop }
+    fn new(crop: Option<Crop>, answer: Option<&ui_boxes::Answer>) -> Self {
+        let picture = answer.filter(|answer| answer.has_picture).map(|answer| answer.picture);
+        Known { clean: crop.is_some() || picture.is_some(), crop, picture }
     }
 }
 
@@ -117,12 +121,39 @@ pub struct CropView {
     crop: Option<Crop>,
     /// See `Known::clean`.
     clean: bool,
+    /// See `Known::picture`.
+    picture: Option<[i32; 4]>,
+    /// The biggest face, as left, top, width and height in percent of the image. Measured by the image
+    /// categorizer, so only for images of a library it has gone through.
+    face: Option<[f32; 4]>,
 }
 
 impl CropView {
     fn new(path: String, known: Option<Known>) -> Self {
         let clean = known.as_ref().is_some_and(|known| known.clean);
-        CropView { path, known: known.is_some(), clean, crop: known.and_then(|known| known.crop) }
+        let picture = known.as_ref().and_then(|known| known.picture);
+        CropView { path, known: known.is_some(), clean, picture, face: None, crop: known.and_then(|known| known.crop) }
+    }
+}
+
+/// Reads the faces the image categorizer has measured. No library, no database or no such table: no faces.
+struct Faces(Option<rusqlite::Connection>);
+
+impl Faces {
+    fn of(root: Option<&str>) -> Self {
+        let open = |root: &str| {
+            let path = Path::new(root).join(crate::media_labels::DB_FILE_NAME);
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let db = rusqlite::Connection::open_with_flags(path, flags).ok()?;
+            db.busy_timeout(Duration::from_secs(2)).ok()?;
+            Some(db)
+        };
+        Faces(root.and_then(open))
+    }
+
+    fn get(&self, key: &str) -> Option<[f32; 4]> {
+        let mut found = self.0.as_ref()?.prepare_cached("SELECT x, y, w, h FROM faces WHERE hash = ?1 AND height > 0").ok()?;
+        found.query_row([key], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])).ok()
     }
 }
 
@@ -251,11 +282,11 @@ fn load_cache(path: &Path) -> Cache {
         if entry.v != CACHE_VERSION {
             continue;
         }
-        let has_picture = ui_boxes::parse(&entry.raw).is_some_and(|answer| answer.has_picture);
+        let answer = ui_boxes::parse(&entry.raw);
         if !entry.path.is_empty() {
             cache.paths.insert(entry.path, entry.key.clone());
         }
-        cache.known.insert(entry.key, Known::new(entry.crop, has_picture));
+        cache.known.insert(entry.key, Known::new(entry.crop, answer.as_ref()));
     }
     cache
 }
@@ -274,9 +305,10 @@ fn content_key(path: &str) -> Option<String> {
 }
 
 impl Engine {
-    fn lookup(&self, path: &str) -> CropView {
-        let known = content_key(path).and_then(|key| lock(&self.cache).known.get(&key).cloned());
-        CropView::new(path.to_string(), known)
+    fn lookup(&self, path: &str, faces: &Faces) -> CropView {
+        let key = content_key(path);
+        let known = key.as_ref().and_then(|key| lock(&self.cache).known.get(key).cloned());
+        CropView { face: key.and_then(|key| faces.get(&key)), ..CropView::new(path.to_string(), known) }
     }
 
     fn work(&self, app: &AppHandle) {
@@ -349,7 +381,7 @@ impl Engine {
                 eprintln!("Failed to save a crop: {error}");
             }
         }
-        let known = Known::new(crop, answer.has_picture);
+        let known = Known::new(crop, Some(&answer));
         cache.paths.insert(path.to_string(), key.clone());
         cache.known.insert(key, known.clone());
         Ok(known)
@@ -635,10 +667,14 @@ pub async fn autocrop_get(
     paths: Vec<String>,
     detect: bool,
     next_board: bool,
+    root: Option<String>,
 ) -> Result<Vec<CropView>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let engine = engine(&app)?;
-        let views: Vec<CropView> = paths.iter().map(|path| engine.lookup(path)).collect();
+        let views: Vec<CropView> = {
+            let faces = Faces::of(root.as_deref());
+            paths.iter().map(|path| engine.lookup(path, &faces)).collect()
+        };
         if detect && !is_minimized(&window) {
             let label = window.label().to_string();
             let mut queue = lock(&engine.queue);
@@ -751,6 +787,26 @@ mod tests {
     }
 
     #[test]
+    fn faces_are_read_where_there_are_any() {
+        let root = std::env::temp_dir().join(format!("siv-faces-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let of = || Faces::of(root.to_str());
+        assert_eq!(of().get("a"), None, "no database");
+        let db = rusqlite::Connection::open(root.join(crate::media_labels::DB_FILE_NAME)).unwrap();
+        assert_eq!(of().get("a"), None, "no table");
+        db.execute_batch(
+            "CREATE TABLE faces (hash TEXT PRIMARY KEY, height REAL NOT NULL, x REAL, y REAL, w REAL, h REAL, sure REAL) WITHOUT ROWID;
+             INSERT INTO faces VALUES ('a', 20, 40, 10, 12, 20, 0.9), ('nobody', 0, NULL, NULL, NULL, NULL, NULL);",
+        )
+        .unwrap();
+        assert_eq!(of().get("a"), Some([40.0, 10.0, 12.0, 20.0]));
+        assert_eq!(of().get("nobody"), None);
+        assert_eq!(Faces::of(None).get("a"), None);
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_page_that_is_only_ui_is_not_clean() {
         let path = std::env::temp_dir().join(format!("ui-boxes-clean-{}.jsonl", std::process::id()));
         let line = |key: &str, crop: &str, picture: bool| format!(
@@ -761,6 +817,7 @@ mod tests {
         let cache = load_cache(&path);
         let _ = fs::remove_file(&path);
         assert!(cache.known["cut"].clean && cache.known["none"].clean && !cache.known["page"].clean);
+        assert_eq!((cache.known["none"].picture, cache.known["page"].picture), (Some([0, 0, 1000, 1000]), None));
         assert!(cache.paths.is_empty(), "lines from before paths were kept still load");
     }
 

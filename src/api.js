@@ -52,6 +52,9 @@ window.viewerAPI = {
   onCategorizedScanProgress: (callback) =>
     listen('categorized-scan-progress', event => callback(event.payload)),
   setImageCategory: (root, path, category) => invoke('set_image_category', { root, path, category }),
+  // The NSFW level or the type of one image, by hand. Resolves to what it was; pass that as `undo` to go back.
+  setImageLabel: (root, path, field, value, undo = null) => invoke('set_image_label', { root, path, field, value, undo }),
+  getAssignedImageVeil: () => invoke('get_assigned_image_veil'),
   findCategorizerRoot: (path) => invoke('find_categorizer_root', { path }),
   loadSettings: () => invoke('load_settings'),
   saveSettings: (settings) => invoke('save_settings', { settings }),
@@ -64,8 +67,11 @@ window.viewerAPI = {
 
   // Auto-crop (src-tauri/src/autocrop.rs): where the browser and app UI is on each image.
   // Unknown images are looked at by the local vision model, but only while a run is going.
-  autocropGet: (paths, { nextBoard = false } = {}) =>
-    invoke('autocrop_get', { paths, detect: true, nextBoard }),
+  // `root` = the library whose measured faces come along.
+  autocropGet: (paths, { nextBoard = false, detect = true, root = null } = {}) =>
+    invoke('autocrop_get', { paths, detect, nextBoard, root }),
+  // Width and height of each image as it is shown (image_shape.rs), for the tall and wide cells.
+  getImageShapes: (paths) => invoke('image_shapes', { paths }),
   // Paths of the images known to show without UI.
   autocropReady: () => invoke('autocrop_ready'),
   // With `minutes` it is a sitting, which ends by itself.
@@ -83,7 +89,7 @@ window.viewerAPI = {
   minimizeImageWindows: () => invoke('minimize_image_windows'),
   windowClose: () => invoke('window_close'),
 
-  openImageWindow: (path, rect, naturalWidth, naturalHeight) => invoke('open_image_window', {
+  openImageWindow: (path, rect, naturalWidth, naturalHeight, veiled = false) => invoke('open_image_window', {
     path,
     rectX: rect.x,
     rectY: rect.y,
@@ -91,6 +97,7 @@ window.viewerAPI = {
     rectH: rect.height,
     naturalW: naturalWidth,
     naturalH: naturalHeight,
+    veiled,
   }),
   getAssignedImagePath: () => invoke('get_assigned_image_path'),
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.

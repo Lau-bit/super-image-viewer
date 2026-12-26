@@ -215,3 +215,5 @@ body.favorited #favorite-badge {
   margin: 4px 6px;
   background: var(--s-raised, #2a2a2a);
 }
+
+body.is-veiled:not(.reveal-held) #image { filter: blur(48px); }

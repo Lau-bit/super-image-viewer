@@ -47,11 +47,17 @@ const CATEGORIZED_LARGE_LIBRARY_THRESHOLD = 2000;
 // "one larger slot", not a family of sizes, so a merged board still reads as the same grid rather
 // than a collage. Four positions in, one image slot out: a 16-position board therefore runs from
 // 16 small images (no merges) to 4 large ones (4 merges), which is the whole depth/quantity dial.
-const MERGE_SPAN = 2;
-// Unaligned blocks (a cell straddling the middle two columns) are the interesting positions, but
-// they fragment the board, so a greedy pass can come up short of the count the slider asked for.
-// Retry a few times before falling back to the aligned tiling, which always reaches the maximum.
-const MERGE_PLACEMENT_ATTEMPTS = 24;
+const MERGE_SPAN = BoardLayout.MERGE_SPAN;
+// Tall and wide cells (board-layout.js): a portrait image takes two positions, one above the other, and a
+// wide one two side by side. What shape an image is, is only known from its file, so a few spare candidates
+// are measured with every board: an image that leaves such a cell then has another to hand it to.
+const SPARE_SHAPES = 24;
+// About one image in fifty is a portrait. For a board that has to have some, this many are measured at a
+// time until enough are found, and this many times at most.
+const PORTRAIT_SEARCH = 96;
+const PORTRAIT_SEARCHES = 4;
+const TALL_CELL_CHOICES = ['off', 'auto', '1', '2', '3'];
+const MAX_WIDE_CELLS = 4;
 // Locked cells: the image stays put while the rest of the board refreshes, and
 // the image is filed into this category so it can be found later in the
 // image-categorizer app (the user created this exact category name there).
@@ -150,7 +156,12 @@ const state = {
   // images on a board differ from it, and vary from board to board.
   mergeEnabled: false,
   mergeRatio: 50,         // propensity: each candidate 2x2 block merges with this probability
-  // The board's cell geometry — {cols, rows, cells, merged, slotCount} — or null for the plain
+  // Portrait images get a cell two positions high: 'off', 'auto' (when one comes up), or at least that many
+  // per board. Wide ones get two side by side, up to `wideCells` per board; nearly every video frame would
+  // do for one. Like merging, both are a layer over every browse mode.
+  tallCells: '1',
+  wideCells: 2,
+  // The board's cell geometry — {cols, rows, cells, merged, tall, wide, slotCount} — or null for the plain
   // one-image-per-position grid. It has to travel WITH the slots (history entries, the slideshow
   // plan, every re-render) because the slot array alone cannot say which of its entries is the
   // big one; a board replayed against a newly rolled layout would put the wrong images in the
@@ -175,9 +186,18 @@ const state = {
   settingsOpen: false,
   shortcutsOpen: false,
 
-  // Agent-safe mode: when on, categories in AGENT_BLOCKED_CATEGORIES can never
+  // Agent-safe mode: when on, the levels in AGENT_BLOCKED_LEVELS can never
   // enter the shown set (see window.SIV). Off for normal human use.
   agentSafe:    false,
+
+  // What is shown, blurred or hidden (media-filter.js). Starts from the saved startup view in every
+  // window; a change lasts until the window closes unless it is saved as the startup view.
+  view: mediaFilter.normalize(null),
+  // Every type the library is sorted by; empty while the older single categories are listed.
+  types: [],
+  // Folders and favorites: the images before the view was applied, for applying another one.
+  looseImages: [],
+  looseLabel: '',
 };
 
 // Categories an automated agent must never be able to surface. Enforced both at
@@ -186,12 +206,12 @@ const state = {
 // and the SIV API refuses these regardless of the mode.
 // Nudity: image-categorizer-tauri's content rating splits it off from Explicit, so
 // without it here those images would become reachable the moment they moved.
-const AGENT_BLOCKED_CATEGORIES = new Set(['Explicit', 'Nudity']);
-// Never on screen unless ticked, whichever mode is dealing the board.
-const TICK_TO_SHOW_CATEGORIES = new Set(['Explicit', 'Nudity', 'Suggestive']);
-function isAgentBlocked(name) {
-  return AGENT_BLOCKED_CATEGORIES.has(name);
-}
+//
+// Levels, not categories: a K-pop image rated Nudity is as blocked as any other.
+const AGENT_BLOCKED_LEVELS = new Set(['explicit', 'nudity', 'unsure']);
+const isAgentBlocked = image => AGENT_BLOCKED_LEVELS.has(mediaFilter.levelOf(image));
+// The type of an image nobody has sorted. Also media_labels.rs.
+const NO_TYPE = 'Not sorted yet';
 
 // Per-image manual pan/zoom override (grid only) — keyed by <img> so it's
 // automatically dropped once that element is discarded (new image in slot).
@@ -257,6 +277,8 @@ let undoChain = Promise.resolve();
 
 // Blocks persistSettings() during the startup load
 let startupDone = false;
+// The list of types arrived while nothing is saved yet, so it is saved when startup is over.
+let typesUnsaved = false;
 let windowLabel = 'main';
 let startupWatchdogTimer = null;
 let categorizedScanSequence = 0;
@@ -286,6 +308,9 @@ const appSettings = {
   startupMultiFolderFilter: [],
   startupCategorizedRoot: null,
   startupCategorizedCategoryFilter: [],
+  startupView: null,
+  typesTicked: false,
+  typesKnown: [],
 };
 
 // ==============================
@@ -330,6 +355,8 @@ const btnMerge           = document.getElementById('btn-merge');
 const mergeRatioSlider   = document.getElementById('merge-ratio-slider');
 const mergeRatioValue    = document.getElementById('merge-ratio-value');
 const mergePanelToggle   = document.getElementById('merge-panel-toggle');
+const mergePanelTall     = document.getElementById('merge-panel-tall');
+const mergePanelWide     = document.getElementById('merge-panel-wide');
 const mergePanelSlider   = document.getElementById('merge-panel-slider');
 const mergePanelValue    = document.getElementById('merge-panel-value');
 const mergePanelDetail   = document.getElementById('merge-panel-detail');
@@ -434,38 +461,6 @@ function applyGridLayout(count, layout = null) {
 // touches the pool: which images a board draws is the browse mode's business, how big they are is
 // this. See `state.mergeEnabled`.
 
-// Fisher-Yates on a copy — the callers below all want a random ORDER, not a random pick.
-function shuffled(list) {
-  const out = [...list];
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
-}
-
-// The grid positions a 2x2 block anchored at (col,row) covers, as row-major indices.
-function blockPositions(col, row, cols) {
-  const out = [];
-  for (let r = row; r < row + MERGE_SPAN; r++) {
-    for (let c = col; c < col + MERGE_SPAN; c++) out.push(r * cols + c);
-  }
-  return out;
-}
-
-// Every 2x2 block that fits inside the `count` USED positions. The grid is often wider than the
-// count (13 images tile a 4x4 with three positions spare), and a block may not straddle one of
-// the spares — that would hand the board a cell the count never asked for.
-function mergeCandidates(cols, rows, count) {
-  const out = [];
-  for (let row = 0; row + MERGE_SPAN <= rows; row++) {
-    for (let col = 0; col + MERGE_SPAN <= cols; col++) {
-      if (blockPositions(col, row, cols).every(index => index < count)) out.push({ col, row });
-    }
-  }
-  return out;
-}
-
 // How many merges this board gets: one Bernoulli trial per slot in the aligned tiling. That makes
 // the slider a *propensity* rather than a count — at 50% on a 4x4 the board comes up anywhere from
 // 0 to 4 merged cells with two typical, which is the variation the mode exists for. A fixed count
@@ -479,81 +474,20 @@ function drawMergeCount(maxMerges) {
   return count;
 }
 
-// Claim up to `want` non-overlapping blocks in a random order.
-function greedyBlocks(candidates, cols, want) {
-  const taken = new Set();
-  const blocks = [];
-  for (const block of shuffled(candidates)) {
-    if (blocks.length >= want) break;
-    const positions = blockPositions(block.col, block.row, cols);
-    if (positions.some(index => taken.has(index))) continue;
-    for (const index of positions) taken.add(index);
-    blocks.push(block);
-  }
-  return blocks;
-}
-
-// Unaligned blocks are allowed on purpose — a merged cell straddling the middle two columns is
-// exactly the "randomised position" this mode is for, and restricting merges to the four quadrants
-// makes every merged board look like the same four arrangements. They can fragment the grid though
-// (a block in the dead centre of a 4x4 leaves no room for a second one), so a board that comes up
-// short retries, and only then falls back to the aligned tiling — the one arrangement guaranteed to
-// reach the maximum, which is what the top of the slider has to deliver.
-function placeMergeBlocks(candidates, aligned, cols, want) {
-  if (want <= 0) return [];
-  for (let attempt = 0; attempt < MERGE_PLACEMENT_ATTEMPTS; attempt++) {
-    const blocks = greedyBlocks(candidates, cols, want);
-    if (blocks.length === want) return blocks;
-  }
-  return greedyBlocks(aligned, cols, want);
-}
-
 // The most merges a `count`-position board can hold: the aligned (quadrant) tiling, which is the
 // densest packing of non-overlapping 2x2 blocks. Also the number of Bernoulli trials the slider
 // gets, so "100%" means "as merged as this board size can be".
 function maxMergesFor(count) {
   const { cols, rows } = gridDimensions(count);
-  return alignedMergeCandidates(cols, rows, count).length;
+  return BoardLayout.maxMerges(cols, rows, count);
 }
 
-function alignedMergeCandidates(cols, rows, count) {
-  return mergeCandidates(cols, rows, count)
-    .filter(block => block.col % MERGE_SPAN === 0 && block.row % MERGE_SPAN === 0);
-}
-
-// Roll this board's cell geometry. Returns null for a plain board — including when merging is on
-// but the dice came up empty, since a zero-merge layout IS the default grid and saying so lets
-// every downstream `if (layout)` mean "this board has a big cell in it".
-function buildBoardLayout(count) {
-  if (!state.mergeEnabled || state.mergeRatio <= 0 || count < MERGE_SPAN * MERGE_SPAN) return null;
+// This board's 2x2 blocks. Placed before the images are picked: how many there are does not depend
+// on what the images turn out to be.
+function rollMergeBlocks(count) {
+  if (!state.mergeEnabled || state.mergeRatio <= 0 || count < MERGE_SPAN * MERGE_SPAN) return [];
   const { cols, rows } = gridDimensions(count);
-  const candidates = mergeCandidates(cols, rows, count);
-  const aligned = alignedMergeCandidates(cols, rows, count);
-  const blocks = placeMergeBlocks(candidates, aligned, cols, drawMergeCount(aligned.length));
-  if (!blocks.length) return null;
-
-  const owner = new Map();                       // grid position -> its block
-  for (const block of blocks) {
-    for (const index of blockPositions(block.col, block.row, cols)) owner.set(index, block);
-  }
-
-  // Row-major walk, so the cells still read left-to-right, top-to-bottom. That order is the one
-  // "Image i of n", Ctrl-drag reordering and the locked-cell indices all speak in, and a merged
-  // cell takes the place of its top-left position rather than being appended at the end.
-  const cells = [];
-  const emitted = new Set();
-  for (let index = 0; index < count; index++) {
-    const block = owner.get(index);
-    if (!block) {
-      cells.push({ col: index % cols, row: Math.floor(index / cols), span: 1 });
-      continue;
-    }
-    const head = block.row * cols + block.col;
-    if (emitted.has(head)) continue;
-    emitted.add(head);
-    cells.push({ col: block.col, row: block.row, span: MERGE_SPAN });
-  }
-  return { cols, rows, cells, merged: blocks.length, slotCount: cells.length };
+  return BoardLayout.mergeBlocks(cols, rows, count, drawMergeCount(maxMergesFor(count)));
 }
 
 // grid position -> cell index, for the keyboard walk. Memoised onto the layout, which is immutable
@@ -562,8 +496,8 @@ function layoutOwnerMap(layout) {
   if (layout.ownerMap) return layout.ownerMap;
   const owner = new Map();
   layout.cells.forEach((cell, index) => {
-    for (let r = cell.row; r < cell.row + cell.span; r++) {
-      for (let c = cell.col; c < cell.col + cell.span; c++) owner.set(r * layout.cols + c, index);
+    for (let r = cell.row; r < cell.row + cell.h; r++) {
+      for (let c = cell.col; c < cell.col + cell.w; c++) owner.set(r * layout.cols + c, index);
     }
   });
   layout.ownerMap = owner;
@@ -574,9 +508,19 @@ function layoutOwnerMap(layout) {
 // expectation, not a promise — it exists so the readouts that project a board ("N geo · M
 // categorized per board of B") don't quote a board size merging has already shrunk.
 function expectedSlotCount(count = state.imageCount) {
-  if (!state.mergeEnabled || state.mergeRatio <= 0) return count;
-  const expectedMerges = (maxMergesFor(count) * state.mergeRatio) / 100;
-  return Math.max(1, Math.round(count - expectedMerges * (MERGE_SPAN * MERGE_SPAN - 1)));
+  const merging = state.mergeEnabled && state.mergeRatio > 0;
+  const merges = merging ? (maxMergesFor(count) * state.mergeRatio) / 100 : 0;
+  const free = count - merges * MERGE_SPAN * MERGE_SPAN;
+  const { cols, rows } = gridDimensions(count);
+  const wide = BoardLayout.suitsWideCell(16, 9, boardCellAspect(cols, rows)) ? (state.wideCells && (1 + state.wideCells) / 2) : 0;
+  const pairs = Math.min(free / 2, portraitsWanted() + wide);
+  return Math.max(1, Math.round(count - merges * (MERGE_SPAN * MERGE_SPAN - 1) - pairs));
+}
+
+// How many portraits a board has to have. Only a random board can go looking for them: by date the images
+// are what they are, and in a blend each side has its share.
+function portraitsWanted() {
+  return state.displayMode === 'random' && !usesBlendPool() ? Number(state.tallCells) || 0 : 0;
 }
 
 // Image slots on the board CURRENTLY shown, which is what chrono paging has to step by.
@@ -742,17 +686,32 @@ function pickBlendPaths(n, exclude, chronoOffset) {
   return [...geoPicks, ...catPicks, ...spill];
 }
 
-// Build a board: a slot array (image paths + null empty slots, all shuffled together) and the cell
-// geometry it was built for. Locked images are reserved at their saved positions first, kept out
-// of the random/chrono pick so they never appear twice, and everything else fills in around them —
-// so a refresh reshuffles the board but never a locked cell.
+// A board is built in two steps, because whether an image gets a tall cell depends on its shape,
+// and that is read from its file. `drawBoard` picks the images; `composeBoard`, once their shapes
+// are known, lays out the cells and pours the images in.
 //
-// Returns the layout alongside the slots rather than stashing it, because the two are one board:
-// the slot count is DERIVED from the layout (each merged cell swallows four grid positions and
-// gives back one slot), so a caller holding one without the other holds a board it cannot render.
-function generateSlots(chronoOffset = state.chronoOffset) {
-  const layout   = buildBoardLayout(state.imageCount);
-  const total    = layout ? layout.slotCount : state.imageCount;
+// Locked images are reserved at their saved positions first, kept out of the random/chrono pick so
+// they never appear twice, and everything else fills in around them — so a refresh reshuffles the
+// board but never a locked cell.
+function drawBoard(chronoOffset = state.chronoOffset) {
+  const count    = state.imageCount;
+  const { cols, rows } = gridDimensions(count);
+  const blocks   = rollMergeBlocks(count);
+  // Merged cells can fill the whole grid. A board that has to have tall ones, or room for a locked image
+  // that takes two positions, gives up some of them.
+  const cellAspect = boardCellAspect(cols, rows);
+  const locks = { tall: 0, wide: 0, '': 0 };
+  for (const path of state.lockedImages.keys()) locks[bigCellFor(path, cellAspect)]++;
+  const must = {
+    tall: state.tallCells === 'off' ? 0 : Math.max(portraitsWanted(), locks.tall),
+    wide: state.wideCells ? locks.wide : 0,
+  };
+  const hasRoom = () => {
+    const board = BoardLayout.compose(cols, rows, count, blocks, must);
+    return !must.tall && !must.wide || !!board && board.tall >= must.tall && board.wide >= must.wide;
+  };
+  while (blocks.length && !hasRoom()) blocks.pop();
+  const total    = count - blocks.length * (MERGE_SPAN * MERGE_SPAN - 1);
   const reserved = lockedReservations(total);     // Map<index, path>
   const lockedPaths  = new Set(reserved.values());
   const lockedCount  = reserved.size;
@@ -768,27 +727,215 @@ function generateSlots(chronoOffset = state.chronoOffset) {
       ? pickRandom(freshImgN, lockedPaths)
       : pickChrono(freshImgN, chronoOffset, lockedPaths);
 
-  // Non-locked slot contents: fresh images, padding nulls, and empty slots,
-  // shuffled together — then poured into the positions locks didn't claim.
-  const nonLocked = [
-    ...paths,
-    ...Array(Math.max(0, freshImgN - paths.length)).fill(null),
-    ...Array(empties).fill(null),
-  ];
-  for (let i = nonLocked.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [nonLocked[i], nonLocked[j]] = [nonLocked[j], nonLocked[i]];
-  }
+  const maxTalls = state.tallCells === 'off' ? 0 : BoardLayout.maxTalls(cols, rows, count, blocks);
+  const maxWides = state.wideCells ? Math.max(must.wide, 1 + Math.floor(Math.random() * state.wideCells)) : 0;
+  const spares = maxTalls || maxWides
+    ? pickEvenlyFrom(state.allImages, SPARE_SHAPES, new Set([...lockedPaths, ...paths]))
+    : [];
+  return {
+    count, cols, rows, blocks, empties, paths, spares, maxTalls, maxWides, chronoOffset,
+    // Portraits fetched from the rest of the pool, for a board that has to have some (`findPortraits`).
+    portraitsWanted: Math.min(portraitsWanted(), maxTalls),
+    portraits: null,
+    locked: [...lockedPaths],
+    pool: state.allImages,
+  };
+}
 
-  const slots = new Array(total).fill(undefined);
-  for (const [index, path] of reserved) {
-    if (index >= 0 && index < total) slots[index] = path;
+// The second step: the board as a slot array (image paths + null empty slots) and the cell geometry
+// it was built for. The two are one board: the slot count is DERIVED from the layout (a merged cell
+// swallows four grid positions and a tall or a wide one two, and each gives back one slot), so a caller
+// holding one without the other holds a board it cannot render.
+function composeBoard(draw) {
+  const { count, cols, rows, blocks } = draw;
+  const cellAspect = boardCellAspect(cols, rows);
+  const limit = { tall: draw.maxTalls, wide: draw.maxWides };
+  const fits = path => (path ? bigCellFor(path, cellAspect) : '');
+  const random = state.displayMode === 'random';
+
+  // Hand out positions (a merged block counts as one) until the board is full. An image in a tall or a wide
+  // cell takes two, so it holds fewer images than were picked and the last picks are left over.
+  let units = count - blocks.length * (MERGE_SPAN * MERGE_SPAN - 1) - draw.empties;
+  const planned = new Map();                       // path -> 'tall' or 'wide'
+  const made = { tall: 0, wide: 0 };
+  const claim = path => {
+    const shape = fits(path);
+    const big = !!shape && units >= 2 && made[shape] < limit[shape];
+    if (big) {
+      planned.set(path, shape);
+      made[shape]++;
+    }
+    units -= big ? 2 : 1;
+  };
+  draw.locked.forEach(claim);
+
+  // A random or blended pick is in groups (ready ones first, geo first): mix it before cutting it. The
+  // portraits a board has to have go before the rest.
+  let picks = random || usesBlendPool() ? shuffled(draw.paths) : draw.paths;
+  if (draw.portraitsWanted) {
+    const missing = draw.portraitsWanted - made.tall;
+    const portraits = [...picks.filter(path => fits(path) === 'tall'), ...(draw.portraits || [])].slice(0, Math.max(0, missing));
+    picks = [...new Set([...portraits, ...picks])];
   }
-  let k = 0;
-  for (let i = 0; i < total; i++) {
-    if (slots[i] === undefined) slots[i] = k < nonLocked.length ? nonLocked[k++] : null;
+  const fresh = [];
+  const take = path => { claim(path); fresh.push(path); };
+  // One position left and a portrait next: a wide image fits it better. Not by date, where an image
+  // passed over would be a gap between two pages.
+  const passedOver = [];
+  let next = 0;
+  const fill = () => {
+    for (; next < picks.length && units > 0; next++) {
+      const path = picks[next];
+      if (random && units === 1 && made.tall < limit.tall && fits(path) === 'tall') passedOver.push(path);
+      else take(path);
+    }
+  };
+  fill();
+
+  // Merged, tall and wide cells together do not always go into the grid. A wide image without its cell takes
+  // a plain one, and the position that leaves free goes to the next pick.
+  const base = BoardLayout.compose(cols, rows, count, blocks, made);
+  const room = { tall: base ? base.tall : 0, wide: base ? base.wide : 0 };
+  for (const shape of ['tall', 'wide']) {
+    const extra = [...planned].filter(([, other]) => other === shape).map(([path]) => path).slice(room[shape]);
+    for (const path of extra) planned.delete(path);
+    units += extra.length;
+    limit[shape] = made[shape] = room[shape];
   }
+  fill();
+  // Every pick left may be a portrait: a spare wide one will do. Not in a blend, where a spare may be
+  // from the wrong side.
+  if (passedOver.length && !usesBlendPool()) {
+    for (const path of draw.spares) if (units > 0 && fits(path) !== 'tall') take(path);
+  }
+  for (const path of passedOver) if (units > 0) take(path);
+
+  const total = count - blocks.length * (MERGE_SPAN * MERGE_SPAN - 1) - room.tall - room.wide;
+  const reserved = lockedReservations(total);
+  const shapeOf = path => planned.get(path) || '';
+  const wanted = new Map([...reserved].map(([index, path]) => [index, shapeOf(path)]));
+  const layout = wanted.size ? BoardLayout.composeAround(cols, rows, count, blocks, base, wanted) : base;
+  const blanks = Math.max(0, total - reserved.size - fresh.length);
+  const slots = BoardLayout.assign(layout, total, reserved, [...fresh, ...Array(blanks).fill(null)], shapeOf);
   return { slots, layout };
+}
+
+// Fisher-Yates on a copy.
+function shuffled(list) {
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------
+// Image shapes, for the tall and wide cells
+// ------------------------------------------------------------------
+const imageShapes = new Map();    // path -> {w, h} as shown; 0x0 for one that cannot be read
+const cropsAsked = new Set();     // paths whose crop was looked up along with their shape
+const measuredCuts = new Map();   // path -> what `measuredCut` made of the two, until the crop changes
+
+// Width / height of one grid position, which decides whether a big cell suits a picture.
+function boardCellAspect(cols, rows) {
+  const width = imageGrid.clientWidth || window.innerWidth;
+  const height = imageGrid.clientHeight || window.innerHeight;
+  return (width / cols) / (height / rows);
+}
+
+const sizeOf = ([l, t, r, b]) => ({ w: r - l, h: b - t });
+
+// The picture in an image without its UI, and the upright one inside it if there is one. A screenshot of a
+// portrait video is landscape until its browser UI is cut off, and may still have blurred strips then.
+function measuredCut(path) {
+  const known = measuredCuts.get(path);
+  if (known) return known;
+  const shape = imageShapes.get(path);
+  if (!shape || !shape.w) return null;
+  const { w, h } = shape;
+  const { picture, face } = (appSettings.autoCropUi && imageExtras.get(path)) || {};
+  const found = appSettings.autoCropUi && imageCrops.get(path);
+  const crop = found && found.w === w && found.h === h ? found : AutoCrop.whole(w, h);
+  const upright = AutoCrop.portraitPart(crop, picture);
+  const cut = {
+    whole: sizeOf(AutoCrop.solve(crop, 0).rect),
+    upright: upright && sizeOf(upright.frame),
+    faceHeight: face ? (face[3] / 100) * h : 0,
+  };
+  measuredCuts.set(path, cut);
+  return cut;
+}
+
+// 'tall' or 'wide' for an image that such a cell shows better than a plain one, else ''.
+function bigCellFor(path, cellAspect) {
+  const cut = measuredCut(path);
+  if (!cut) return '';
+  const { whole, upright, faceHeight } = cut;
+  const isTall = size => size && BoardLayout.suitsTallCell(size.w, size.h, cellAspect);
+  if (isTall(whole) || isTall(upright)) return 'tall';
+  // Not where a face is taller than what a wide cell shows of the picture.
+  return BoardLayout.suitsWideCell(whole.w, whole.h, cellAspect) && faceHeight * 2 * cellAspect < whole.w ? 'wide' : '';
+}
+
+function unmeasured(draw) {
+  if (!draw.maxTalls && !draw.maxWides) return [];
+  return [...draw.locked, ...draw.paths, ...draw.spares]
+    .filter(path => !imageShapes.has(path) || (appSettings.autoCropUi && !cropsAsked.has(path)));
+}
+
+// Whether a board can be laid out with what is known now.
+function isReadyToCompose(draw) {
+  return !unmeasured(draw).length && (!draw.portraitsWanted || !!draw.portraits);
+}
+
+async function prepareDraw(draw) {
+  const missing = unmeasured(draw);
+  if (missing.length) await measureImages(missing);
+  if (draw.portraitsWanted && !draw.portraits) draw.portraits = await findPortraits(draw);
+}
+
+// Portraits for a board that has too few: from the ones met so far, and by measuring more of the pool when
+// those run out. None that is still in the history, or the same few would come round all the time.
+async function findPortraits(draw) {
+  const cellAspect = boardCellAspect(draw.cols, draw.rows);
+  const isPortrait = path => bigCellFor(path, cellAspect) === 'tall';
+  const missing = draw.portraitsWanted - [...draw.locked, ...draw.paths].filter(isPortrait).length;
+  if (missing <= 0) return [];
+  const used = new Set([...draw.locked, ...draw.paths, ...hist.stack.flatMap(entry => entry.slots)]);
+  const pool = new Set(draw.pool.map(image => image.path));
+  const found = shuffled([...imageShapes.keys()].filter(path => pool.has(path) && !used.has(path) && isPortrait(path)));
+  for (let search = 0; found.length < missing && search < PORTRAIT_SEARCHES; search++) {
+    const more = pickEvenlyFrom(draw.pool, PORTRAIT_SEARCH, new Set([...used, ...imageShapes.keys()]));
+    if (!more.length) break;
+    await measureImages(more);
+    found.push(...more.filter(isPortrait));
+  }
+  return found.slice(0, missing);
+}
+
+// Read the shapes, and with cropping on the known crops too. Neither wakes the model.
+async function measureImages(paths) {
+  const cropping = appSettings.autoCropUi;
+  const failed = error => { console.error('Measuring images failed:', error); return []; };
+  const [shapes, crops] = await Promise.all([
+    window.viewerAPI.getImageShapes(paths).catch(failed),
+    cropping ? window.viewerAPI.autocropGet(paths, { detect: false, root: state.categorizedRoot }).catch(failed) : [],
+  ]);
+  for (const { path, w, h } of shapes) imageShapes.set(path, { w, h });
+  if (cropping) paths.forEach(path => cropsAsked.add(path));
+  for (const path of paths) measuredCuts.delete(path);
+  crops.forEach(noteCropView);
+}
+
+// Measuring takes a moment, so a board can be overtaken: by a newer one, or by an arrow or a
+// shuffle that takes the screen (`claimBoard`). An overtaken board is dropped.
+let boardTicket = 0;
+let shownTicket = 0;
+let pendingBoard = Promise.resolve();
+
+function claimBoard() {
+  shownTicket = ++boardTicket;
 }
 
 // ==============================
@@ -820,6 +967,7 @@ function boardSetId() {
 }
 
 function restoreEntry(entry, options = {}) {
+  claimBoard();
   // Overlay locks onto a copy so a locked cell never changes even when an older
   // set is replayed; the stored history entry itself is left untouched.
   state.displayedSlots = overlayLocks([...entry.slots]);
@@ -1077,6 +1225,13 @@ async function filePreviouslyPinned(path) {
     }
     if (!root) return false;
     await window.viewerAPI.setImageCategory(root, path, PREVIOUSLY_PINNED_CATEGORY);
+    // Sorted by type, that is a mark: the picture keeps its type.
+    if (state.types.length) {
+      await window.viewerAPI.setImageLabel(root, path, 'mark', PREVIOUSLY_PINNED_CATEGORY.toLowerCase());
+      const image = categorizedImageFor(path);
+      if (image) image.mark = PREVIOUSLY_PINNED_CATEGORY.toLowerCase();
+      return true;
+    }
     // Keep the category panel/counts current when it's the root we're browsing.
     if (usesCategorizedRoot() && state.categorizedRoot === root) {
       applyLocalCategoryChange(path, PREVIOUSLY_PINNED_CATEGORY);
@@ -1130,6 +1285,8 @@ function applyImageSlot(img, slot, position = null) {
   img.removeAttribute('title');
   const cell = img.closest('.grid-cell');
   setCellAccessibility(cell, slot, position);
+  // Before the picture can appear, never after.
+  if (cell) cell.classList.toggle('is-veiled', isVeiled(slot));
   img.classList.remove('loaded');
   const reveal = () => {
     if (img.getAttribute('data-src') !== slot) return;
@@ -1212,7 +1369,7 @@ function flushImageLoadFailures() {
   state.displayedSlots.forEach((slot, index) => {
     if (!dropped.has(slot)) return;
     shown.delete(slot);
-    const replacement = pickReplacementImage(shown);
+    const replacement = pickReplacementImage(shown, index);
     if (replacement) shown.add(replacement);
     state.displayedSlots[index] = replacement;
     changed = true;
@@ -1237,6 +1394,7 @@ function flushImageLoadFailures() {
 // counter is what tells every later zoom pass whether it can skip the manual
 // override work for every cell.
 function clearGridCells() {
+  claimBoard();
   for (const img of imageGrid.querySelectorAll('img')) deleteImageManualZoom(img);
   imageGrid.textContent = '';
   state.displayedLayout = null;
@@ -1283,7 +1441,7 @@ function renderGrid(slots, options = {}) {
     // recomputed per cell: working it out from the DOM means a querySelectorAll
     // + indexOf inside a loop that already knows the answer, which is O(n²) over
     // the board — 99 tiles was 9,801 cell visits per render.
-    const position = { index: i, total: slots.length, span: placement ? placement.span : 1 };
+    const position = { index: i, total: slots.length, shape: placementShape(placement) };
 
     if (slot === null) {
       cell.classList.add('empty-slot');
@@ -1319,6 +1477,8 @@ function renderGrid(slots, options = {}) {
     }
   });
   applyZoomFillToImages();
+  // A tile that stayed may have got its labels since it was drawn.
+  refreshVeils();
   enrichAccessibleOcr();
 
   if (!pendingImageUpdates.length) return;
@@ -1332,20 +1492,24 @@ function renderGrid(slots, options = {}) {
   });
 }
 
-// A merged board places EVERY cell explicitly. Auto-placement cannot be trusted once one cell
-// spans 2x2: it flows the rest around the span and leaves holes the slot array knows nothing
+const placementShape = BoardLayout.shapeOfCell;
+
+// A board with big cells places EVERY cell explicitly. Auto-placement cannot be trusted once one
+// cell spans more than one position: it flows the rest around the span and leaves holes the slot array knows nothing
 // about, so cell i and slot i stop describing the same tile. Plain boards clear the properties
 // back out and go on flowing, since a cell element is reused across renders.
 function applyCellPlacement(cell, placement) {
   if (!placement) {
     if (cell.style.gridColumn) cell.style.gridColumn = '';
     if (cell.style.gridRow) cell.style.gridRow = '';
-    cell.classList.remove('merged-cell');
+    cell.classList.remove('merged-cell', 'tall-cell', 'wide-cell');
     return;
   }
-  cell.style.gridColumn = `${placement.col + 1} / span ${placement.span}`;
-  cell.style.gridRow    = `${placement.row + 1} / span ${placement.span}`;
-  cell.classList.toggle('merged-cell', placement.span > 1);
+  cell.style.gridColumn = `${placement.col + 1} / span ${placement.w}`;
+  cell.style.gridRow    = `${placement.row + 1} / span ${placement.h}`;
+  cell.classList.toggle('merged-cell', placementShape(placement) === 'large');
+  cell.classList.toggle('tall-cell', placementShape(placement) === 'tall');
+  cell.classList.toggle('wide-cell', placementShape(placement) === 'wide');
 }
 
 function setCellAccessibility(cell, path, position = null) {
@@ -1379,19 +1543,22 @@ function accessibleImageName(cell, path, position = null) {
     index = cells.indexOf(cell);
     total = cells.length;
   }
-  // A merged cell is four positions of board given to one image, and that is a visible fact about
+  // A big cell is several positions of board given to one image, and that is a visible fact about
   // the tile — so it belongs in the name a screen reader (or an agent) gets, not only in the CSS.
-  const span = position
-    ? (position.span || 1)
-    : (cell && cell.classList.contains('merged-cell') ? MERGE_SPAN : 1);
+  const shape = position ? position.shape : cellShape(cell);
   const parts = [];
   if (index >= 0 && total) parts.push(`Image ${index + 1} of ${total}`);
-  if (span > 1) parts.push('large');
+  if (shape) parts.push(shape);
   // Favoriting is a visible fact about the tile (the star badge), so it belongs in the name a
   // screen reader — or an agent reading the same string — gets.
   if (isFavorite(path)) {
     const listed = [...favoriteListsFor(path)];
     parts.push(listed.length ? `favorite: ${listed.join(', ')}` : 'favorite');
+  }
+  // A name must not tell what the blur hides.
+  if (isVeiled(path)) {
+    parts.push('blurred');
+    return parts.join(' — ');
   }
   const category = usesCategorizedRoot() ? categoryForPath(path) : null;
   if (category) parts.push(category);
@@ -1413,12 +1580,14 @@ function refreshAccessibleNames() {
     if (cell.classList.contains('empty-slot')) return;
     const img = cell.querySelector('img');
     const path = img && img.getAttribute('data-src');
-    if (path) setCellAccessibility(cell, path, { index, total: cells.length, span: cellSpan(cell) });
+    if (path) setCellAccessibility(cell, path, { index, total: cells.length, shape: cellShape(cell) });
   });
 }
 
-function cellSpan(cell) {
-  return cell && cell.classList.contains('merged-cell') ? MERGE_SPAN : 1;
+function cellShape(cell) {
+  if (!cell) return '';
+  if (cell.classList.contains('merged-cell')) return 'large';
+  return cell.classList.contains('tall-cell') ? 'tall' : cell.classList.contains('wide-cell') ? 'wide' : '';
 }
 
 // 2D roving focus between grid tiles. On a plain board, columns mirror applyGridLayout's
@@ -1457,8 +1626,8 @@ function moveGridFocusInLayout(cells, layout, from, key) {
     : key === 'ArrowLeft' ? { x: -1, y: 0 }
     : key === 'ArrowDown' ? { x: 0, y: 1 }
     : { x: 0, y: -1 };
-  let col = step.x > 0 ? cell.col + cell.span - 1 : cell.col;
-  let row = step.y > 0 ? cell.row + cell.span - 1 : cell.row;
+  let col = step.x > 0 ? cell.col + cell.w - 1 : cell.col;
+  let row = step.y > 0 ? cell.row + cell.h - 1 : cell.row;
 
   for (let guard = layout.cols * layout.rows; guard > 0; guard--) {
     col += step.x;
@@ -1524,6 +1693,7 @@ function createReorderGhost(sourceCell) {
   if (!img) return;
   const ghost = document.createElement('div');
   ghost.className = 'reorder-ghost';
+  if (sourceCell.classList.contains('is-veiled')) ghost.classList.add('is-veiled');
   const clone = document.createElement('img');
   clone.src = img.currentSrc || img.src;
   clone.style.objectViewBox = img.style.objectViewBox;
@@ -1771,7 +1941,7 @@ function openFloatingImage(cell) {
   const rect = cell.getBoundingClientRect();
   // Auto-crop is for the grid only: an opened image is always whole, and its window has that shape.
   window.viewerAPI
-    .openImageWindow(path, rect, img.naturalWidth, img.naturalHeight)
+    .openImageWindow(path, rect, img.naturalWidth, img.naturalHeight, isVeiled(path) && !document.body.classList.contains('reveal-held'))
     .catch(error => {
       console.error('Failed to open image window:', error);
       showToast('Failed to open image');
@@ -1810,15 +1980,15 @@ function buildNextSlideshowPlan() {
   }
 
   const chronoOffset = nextChronoOffset();
-  const board = generateSlots(chronoOffset);
-  return {
-    slots: board.slots,
-    // Rolled here, a whole preload ahead of the swap, and carried to the swap with its slots — the
-    // board's shape is decided when its images are picked, not when they appear.
-    layout: board.layout,
-    chronoOffset,
-    fromHistory: false,
-  };
+  return { draw: drawBoard(chronoOffset), chronoOffset, fromHistory: false };
+}
+
+// The layout is rolled here, a whole preload ahead of the swap, and carried to the swap with its
+// slots — the board's shape is decided when its images are picked, not when they appear.
+async function completePlan(plan) {
+  if (!plan.draw) return plan;
+  if (!isReadyToCompose(plan.draw)) await prepareDraw(plan.draw);
+  return { ...composeBoard(plan.draw), chronoOffset: plan.chronoOffset, fromHistory: false };
 }
 
 function preloadImage(path, keepAlive) {
@@ -1877,7 +2047,12 @@ function startSlideshowPreload() {
   if (hist.pos >= hist.stack.length - 1) rotateSetIfActive();
 
   const token = ++state.slideshowPreloadToken;
-  const plan = buildNextSlideshowPlan();
+  completePlan(buildNextSlideshowPlan()).then(plan => {
+    if (state.slideshowPreloadToken === token) preloadPlan(plan, token);
+  });
+}
+
+function preloadPlan(plan, token) {
   const keepAlive = [];
   const paths = [...new Set(plan.slots.filter(Boolean))].slice(0, SLIDESHOW_PRELOAD_MAX_IMAGES);
   requestAutoCrops(plan.slots, { nextBoard: true });
@@ -1920,6 +2095,7 @@ function takeSlideshowPreloadPlan() {
 }
 
 function showPreparedBoard(plan) {
+  claimBoard();
   state.chronoOffset = plan.chronoOffset;
   state.displayedSlots = [...plan.slots];
   state.displayedLayout = plan.layout || null;
@@ -1946,7 +2122,24 @@ function refresh(options = {}) {
   // count or the zoom must not teleport you somewhere else.
   if (options.rotate) rotateSetIfActive();
   if (!state.allImages.length) return;
-  const { slots, layout } = generateSlots();
+  const draw = drawBoard();
+  const ticket = ++boardTicket;
+  if (isReadyToCompose(draw)) {
+    shownTicket = ticket;
+    showDrawnBoard(draw, options);
+    return;
+  }
+  pendingBoard = prepareDraw(draw).then(() => {
+    if (ticket <= shownTicket) return;
+    // The pool changed under it: draw again from what is there now.
+    if (draw.pool !== state.allImages) return refresh({ ...options, rotate: false });
+    shownTicket = ticket;
+    showDrawnBoard(draw, options);
+  }).catch(error => console.error('Building the board failed:', error));
+}
+
+function showDrawnBoard(draw, options) {
+  const { slots, layout } = composeBoard(draw);
   state.displayedSlots = slots;
   state.displayedLayout = layout;
   renderGrid(slots, options);
@@ -2003,23 +2196,48 @@ function navigateForward() {
 // ==============================
 function shuffleCurrent() {
   if (!state.displayedSlots.length) return;
-  const slots = [...state.displayedSlots];
-  // Shuffle only the positions that aren't locked, so pinned cells hold both
-  // their image and their place while everything else rearranges around them.
-  const movable = [];
-  for (let i = 0; i < slots.length; i++) {
-    if (!isLocked(slots[i])) movable.push(i);
-  }
-  for (let a = movable.length - 1; a > 0; a--) {
-    const b = Math.floor(Math.random() * (a + 1));
-    const i = movable[a];
-    const j = movable[b];
-    [slots[i], slots[j]] = [slots[j], slots[i]];
+  claimBoard();
+  let slots = [...state.displayedSlots];
+  if (state.displayedLayout?.tall || state.displayedLayout?.wide) {
+    slots = shuffleWithBigCells(state.displayedLayout, slots);
+  } else {
+    // Shuffle only the positions that aren't locked, so pinned cells hold both
+    // their image and their place while everything else rearranges around them.
+    const movable = [];
+    for (let i = 0; i < slots.length; i++) {
+      if (!isLocked(slots[i])) movable.push(i);
+    }
+    for (let a = movable.length - 1; a > 0; a--) {
+      const b = Math.floor(Math.random() * (a + 1));
+      const i = movable[a];
+      const j = movable[b];
+      [slots[i], slots[j]] = [slots[j], slots[i]];
+    }
   }
   state.displayedSlots = slots;
   renderGrid(slots);
   pushHistory(slots, state.chronoOffset); // shuffled order becomes a new history entry
   announce('Shuffled the current set');
+}
+
+// With tall and wide cells the images cannot simply trade places: portraits would end up in the plain cells.
+// The big cells move instead, and each image goes back to a cell of its shape.
+function shuffleWithBigCells(layout, current) {
+  const { cols, rows, tall, wide } = layout;
+  const merges = layout.cells.filter(cell => BoardLayout.shapeOfCell(cell) === 'large');
+  const shapes = new Map(current.map((path, i) => [path, BoardLayout.shapeAt(layout, i)]));
+  const shapeOf = path => (['tall', 'wide'].includes(shapes.get(path)) ? shapes.get(path) : '');
+  const locked = new Map(current.flatMap((path, i) => (path && isLocked(path) ? [[i, path]] : [])));
+  const count = layout.slotCount + merges.length * (MERGE_SPAN * MERGE_SPAN - 1) + tall + wide;
+
+  const wanted = new Map([...locked].map(([i]) => [i, BoardLayout.shapeAt(layout, i)]));
+  let base = BoardLayout.compose(cols, rows, count, merges, { tall, wide });
+  // The board has this many cells of each shape, so there is a way; the one it has now will do.
+  if (!base || base.tall !== tall || base.wide !== wide) base = layout;
+  const next = wanted.size ? BoardLayout.composeAround(cols, rows, count, merges, base, wanted) : base;
+  state.displayedLayout = next;
+  const contents = current.filter((path, i) => !locked.has(i));
+  return BoardLayout.assign(next, current.length, locked, contents, shapeOf);
 }
 
 // ==============================
@@ -2464,13 +2682,22 @@ function syncEmptyState() {
   const empty = !state.allImages.length;
   document.body.classList.toggle('no-folder', empty);
   const unticked = empty && state.browseMode === 'categorized' && hasCategorizedScan();
-  emptyStateText.textContent = unticked ? 'No images in the ticked categories' : 'Add a folder to display images';
-  btnOpenEmpty.textContent = unticked ? 'Choose Categories' : 'Add Folder';
+  const filtered = empty && (state.browseMode === 'multi' || state.browseMode === 'favorites') && state.looseImages.length > 0;
+  emptyStateText.textContent = unticked ? 'No images are both ticked and allowed by View'
+    : filtered ? 'View hides every image here'
+    : 'Add a folder to display images';
+  btnOpenEmpty.textContent = unticked ? 'Choose Categories' : filtered ? 'Open View' : 'Add Folder';
 }
 
 function loadImagePool(images, label, mode, folder = null) {
   clearSlideshowPreload();
   resetImageFailures();
+  // The two sources no library filter has been over yet.
+  if (mode === 'multi' || mode === 'favorites') {
+    state.looseImages = images;
+    state.looseLabel = label;
+    images = images.filter(image => viewDecision(image) !== 'hide');
+  }
   state.allImages = [...images].sort((a, b) => b.modified - a.modified);
   state.folder = folder;
   state.browseMode = mode;
@@ -3092,23 +3319,21 @@ function renderCategoriesPanel() {
     container.append(empty);
     return;
   }
+  const visibleCounts = countVisibleByCategory();
   for (const category of state.categorizedCategories) {
-    const blocked = state.agentSafe && isAgentBlocked(category.name);
     const row = document.createElement('label');
     row.className = 'category-checkbox-row';
-    if (blocked) row.classList.add('category-blocked');
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
-    checkbox.checked = state.categorizedCategoryFilter.has(category.name) && !blocked;
-    checkbox.disabled = blocked;
+    checkbox.checked = state.categorizedCategoryFilter.has(category.name);
     checkbox.addEventListener('change', () => toggleCategorizedCategory(category.name));
     const name = document.createElement('span');
     name.className = 'category-checkbox-name';
     name.textContent = category.name;
-    if (blocked) name.textContent += ' (blocked — agent-safe)';
     const count = document.createElement('span');
     count.className = 'category-checkbox-count';
-    count.textContent = category.count;
+    const visible = visibleCounts.get(category.name) || 0;
+    count.textContent = visible === category.count ? category.count : `${visible} · ${category.count - visible} hidden`;
     row.append(checkbox, name, count);
     container.append(row);
   }
@@ -3669,15 +3894,90 @@ function categorizedFilteredImages(mode = state.browseMode) {
 // A country set keeps its members whatever they are filed under, except for the categories that have
 // to be ticked to be seen at all.
 function mayShowInSet(image) {
-  if (state.agentSafe && isAgentBlocked(image.category)) return false;
-  return !TICK_TO_SHOW_CATEGORIES.has(image.category) || state.categorizedCategoryFilter.has(image.category);
+  return viewDecision(image) !== 'hide';
+}
+
+// What the view says about an image: 'show', 'blur' or 'hide'. `fromLibrary` = the image is drawn from the
+// whole library rather than from something picked by hand (a set, a folder, the favorites).
+function viewDecision(image, fromLibrary = false) {
+  if (state.agentSafe && isAgentBlocked(image)) return 'hide';
+  return mediaFilter.decide(image, state.view, { random: fromLibrary && state.displayMode === 'random' });
+}
+
+// The labels of whatever is on a tile, from any mode. An image nobody knows counts as not checked.
+let looseIndexSource = null;
+let looseIndex = new Map();
+function labelsFor(path) {
+  if (looseIndexSource !== state.looseImages) {
+    looseIndexSource = state.looseImages;
+    looseIndex = new Map(state.looseImages.map(image => [image.path, image]));
+  }
+  return categorizedImageFor(path) || looseIndex.get(path) || {};
+}
+
+// Whether a tile is blurred. Anything on screen that the level does not say to show is: a locked image, or
+// one the filter has not caught up with, must not be the way around it.
+function isVeiled(path) {
+  const image = labelsFor(path);
+  if (state.agentSafe && isAgentBlocked(image)) return true;
+  return mediaFilter.byLevel(image, state.view) !== 'show';
+}
+
+function refreshVeils() {
+  for (const cell of imageGrid.querySelectorAll('.grid-cell')) {
+    const path = cell.querySelector('img')?.getAttribute('data-src');
+    cell.classList.toggle('is-veiled', !!path && !cell.classList.contains('empty-slot') && isVeiled(path));
+  }
+}
+
+function countVisibleByCategory() {
+  const counts = new Map();
+  for (const image of state.categorizedImages) {
+    if (viewDecision(image, true) !== 'hide') counts.set(image.category, (counts.get(image.category) || 0) + 1);
+  }
+  return counts;
 }
 
 // "Would the category pool show this image?" — shared so a mix rotation, which decides one image
 // at a time whether a retiring set member stays, can't drift from the filter it is standing in for.
 function inCategoryFilter(image) {
-  return state.categorizedCategoryFilter.has(image.category)
-    && !(state.agentSafe && isAgentBlocked(image.category));
+  // Among the older categories, one that only named an NSFW level is not in the list: its level decides.
+  const listed = state.categorizedCategoryFilter.has(image.category) || (!state.types.length && image.category === NO_TYPE);
+  return listed && viewDecision(image, true) !== 'hide';
+}
+
+// The ticked list is one of older categories until the images are sorted by type. The first time types
+// arrive, what was ticked is carried over: Low Text becomes "little text", of every type but the ones that
+// had a category of their own and were not ticked.
+//
+// After that the ticks follow the list when types are renamed, merged or split in the categorizer.
+function noteTypes(types, cameFrom) {
+  if (!Array.isArray(types)) return;
+  state.types = types;
+  if (!types.length) return;
+  const known = appSettings.typesKnown;
+  if (known.join('\n') === types.join('\n')) return;
+  appSettings.typesKnown = types;
+  typesUnsaved = !startupDone;
+  if (appSettings.typesTicked) {
+    if (known.length) {
+      const follow = ticked => mediaFilter.followTypes(ticked, known, types, cameFrom);
+      state.categorizedCategoryFilter = new Set(follow(state.categorizedCategoryFilter));
+      appSettings.startupCategorizedCategoryFilter = follow(appSettings.startupCategorizedCategoryFilter);
+    }
+    persistSettings();
+    return;
+  }
+  const now = mediaFilter.carryOver(state.categorizedCategoryFilter, types);
+  const startup = mediaFilter.carryOver(appSettings.startupCategorizedCategoryFilter, types);
+  state.categorizedCategoryFilter = new Set(now.names);
+  appSettings.startupCategorizedCategoryFilter = startup.names;
+  if (now.text) state.view = { ...state.view, text: now.text };
+  const startupText = startup.text || now.text;
+  if (startupText) appSettings.startupView = { ...mediaFilter.normalize(appSettings.startupView), text: startupText };
+  appSettings.typesTicked = true;
+  syncViewPanel();
+  persistSettings();
 }
 
 // A finished scan of the current root is in memory, so both categorized and geo can be entered
@@ -3760,6 +4060,7 @@ async function enterCategorizedMode(
     partialImages.push(...payload.images);
     state.categorizedImages = [...partialImages];
     state.categorizedCategories = payload.categories || state.categorizedCategories;
+    noteTypes(payload.types, payload.cameFrom);
     if (partialPoolShown) return;
     const filtered = partialImages.filter(inCategoryFilter);
     // Super Image Viewer fills a grid, so wait only until that first grid can
@@ -3790,6 +4091,7 @@ async function enterCategorizedMode(
       state.categorizedRoot = scan.root;
       state.categorizedImages = scan.images;
       state.categorizedCategories = scan.categories;
+      noteTypes(scan.types, scan.cameFrom);
       // The filter is never widened here. It used to tick every category when none of the ticked
       // ones existed, or none was ticked, and that put Explicit on the board unasked.
       renderCategorizedRootRow();
@@ -3870,13 +4172,15 @@ function labelDecidesPool(path) {
   return state.browseMode === 'categorized' || (usesBlendPool() && !state.geoSidePaths.has(path));
 }
 
-function applyLabelChanges({ categories, changed, unlabelled }) {
+function applyLabelChanges({ categories, changed, unlabelled, types, cameFrom }) {
   const leaving = new Set();
   const joining = [];
   const added = [];
-  const relabel = (image, category) => {
+  const sortedAnew = types?.length && types.join('\n') !== state.types.join('\n');
+  noteTypes(types, cameFrom);
+  const relabel = (image, next) => {
     const wasShown = inCategoryFilter(image);
-    image.category = category;
+    Object.assign(image, next);
     if (labelDecidesPool(image.path)) {
       const isShown = inCategoryFilter(image);
       if (wasShown && !isShown) leaving.add(image.path);
@@ -3892,15 +4196,13 @@ function applyLabelChanges({ categories, changed, unlabelled }) {
     if (!image) {
       added.push(next);
       if (labelDecidesPool(next.path) && inCategoryFilter(next)) joining.push(next);
-    } else if (image.category !== next.category) {
-      relabel(image, next.category);
     } else {
-      continue;
+      relabel(image, next);
     }
     touched++;
   }
   const gone = new Set(unlabelled.filter(path => categorizedImageFor(path)));
-  for (const path of gone) relabel(categorizedImageFor(path), null);
+  for (const path of gone) relabel(categorizedImageFor(path), { category: null });
   if (!touched && !gone.size) return;
 
   // The lookup index follows the array's identity, so replace it only when membership changed.
@@ -3915,7 +4217,13 @@ function applyLabelChanges({ categories, changed, unlabelled }) {
     .filter(name => counts.has(name))
     .map(name => ({ name, count: counts.get(name) }));
   renderCategoriesPanel();
+  if (sortedAnew) {
+    // The whole list of categories was exchanged for types: the board starts over with what is ticked now.
+    applyView();
+    return;
+  }
   updatePoolForLabels(leaving, joining);
+  refreshVeils();
 }
 
 // Take images out of the live pool, and put others in, without starting it over: the board,
@@ -3953,7 +4261,7 @@ function updatePoolForLabels(leaving, joining) {
   if (!vacated.length) return;
   for (const index of vacated) state.displayedSlots[index] = null;
   for (const index of vacated) {
-    state.displayedSlots[index] = pickReplacementImage(new Set(state.displayedSlots.filter(Boolean)));
+    state.displayedSlots[index] = pickReplacementImage(new Set(state.displayedSlots.filter(Boolean)), index);
   }
   renderGrid(state.displayedSlots);
   syncHistoryHead();
@@ -3969,20 +4277,10 @@ async function chooseCategorizedRoot(targetMode = 'categorized') {
   await enterCategorizedMode(folder, { targetMode });
 }
 
-// In agent-safe mode, blocked categories can't even sit in the filter set, so
-// the category panel and persisted filter reflect what's actually shown.
-function sanitizeCategoryFilter() {
-  if (!state.agentSafe) return;
-  for (const name of [...state.categorizedCategoryFilter]) {
-    if (isAgentBlocked(name)) state.categorizedCategoryFilter.delete(name);
-  }
-}
-
 // Hand the grid to the CATEGORY pool, whatever mode it was in. The Categorized tab means exactly
 // this, and so does anything else that has decided the category filter now owns the whole board.
 function loadCategorizedPool() {
   claimPoolLoad();
-  sanitizeCategoryFilter();
   renderCategoriesPanel();
   renderSetsPanel();
   const filtered = categorizedFilteredImages('categorized');
@@ -3997,7 +4295,6 @@ function loadCategorizedPool() {
 // drives a share of the board, so it rebuilds the mix; everywhere else the filter IS the board.
 function applyCategorizedFilter() {
   if (usesBlendPool()) {
-    sanitizeCategoryFilter();
     renderCategoriesPanel();
     applyBlendPool();
     return;
@@ -4018,7 +4315,32 @@ function setAllCategorizedCategories(checked) {
   state.categorizedCategoryFilter = checked
     ? new Set(state.categorizedCategories.map(category => category.name))
     : new Set();
-  applyCategorizedFilter(); // sanitizes out blocked categories when agent-safe
+  applyCategorizedFilter();
+}
+
+// Rebuild whichever pool is live after the view changed — in geo/mix mode that re-filters the set on
+// screen. Never changes the mode.
+function applyView() {
+  syncViewPanel();
+  if (state.browseMode === 'geo') {
+    applyGeoPool();
+  } else if (usesBlendPool()) {
+    renderCategoriesPanel();
+    applyBlendPool();
+  } else if (state.browseMode === 'categorized' && state.categorizedRoot) {
+    loadCategorizedPool();
+  } else if (state.browseMode === 'multi' || state.browseMode === 'favorites') {
+    renderCategoriesPanel();
+    if (state.looseImages.length) loadImagePool(state.looseImages, state.looseLabel, state.browseMode);
+  } else {
+    renderCategoriesPanel();
+  }
+  refreshVeils();
+}
+
+function setView(changes) {
+  state.view = mediaFilter.change(state.view, changes);
+  applyView();
 }
 
 // Turn agent-safe mode on/off. On => blocked categories are stripped from the
@@ -4027,17 +4349,7 @@ function setAllCategorizedCategories(checked) {
 function setAgentSafe(on) {
   state.agentSafe = !!on;
   document.body.classList.toggle('agent-safe', state.agentSafe);
-  // Rebuild whichever pool is live — in geo/mix mode that re-filters the set on screen; it must
-  // not change the mode out from under an agent that deliberately entered it.
-  if (state.browseMode === 'geo') {
-    applyGeoPool();
-  } else if (usesBlendPool()) {
-    applyBlendPool();
-  } else if (state.browseMode === 'categorized' && state.categorizedRoot) {
-    loadCategorizedPool();
-  } else {
-    renderCategoriesPanel();
-  }
+  applyView();
   announce(state.agentSafe ? 'Agent-safe mode on' : 'Agent-safe mode off');
   return state.agentSafe;
 }
@@ -4378,19 +4690,30 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
     separator.setAttribute('role', 'separator');
     gridContextMenu.append(separator);
 
+    appendLevelChoices(path);
     const title = document.createElement('div');
     title.className = 'context-menu-title';
-    title.textContent = 'Move to category';
-    gridContextMenu.append(title);
+    title.textContent = state.types.length ? 'Set type' : 'Move to category';
 
-    if (!state.categorizedCategories.length) {
+    if (state.types.length) {
+      gridContextMenu.append(title);
+      for (const name of state.types) {
+        if (name !== NO_TYPE) appendMenuChoice(name, name === categoryForPath(path), () => setLabelByHand(path, 'type', name));
+      }
+    } else if (categoryForPath(path) === NO_TYPE) {
+      // Filed under a category that only names its level: that is set above, and moving it here could not
+      // be undone.
+    } else if (!state.categorizedCategories.length) {
+      gridContextMenu.append(title);
       const empty = document.createElement('div');
       empty.className = 'context-menu-empty';
       empty.textContent = 'No categories available';
       gridContextMenu.append(empty);
     } else {
+      gridContextMenu.append(title);
       const current = categoryForPath(path);
       for (const category of state.categorizedCategories) {
+        if (category.name === NO_TYPE) continue;
         const isCurrent = category.name === current;
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -4412,6 +4735,68 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
 
   openGridContextMenu(x, y);
   if (focusMenu) favoriteBtn.focus({ preventScroll: true });
+}
+
+function appendMenuChoice(label, isCurrent, choose) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.setAttribute('role', 'menuitem');
+  btn.classList.toggle('current', isCurrent);
+  const name = document.createElement('span');
+  name.textContent = label;
+  const mark = document.createElement('span');
+  mark.textContent = isCurrent ? '✓' : '';
+  btn.append(name, mark);
+  btn.addEventListener('click', () => {
+    closeGridContextMenu({ restoreFocus: true });
+    if (!isCurrent) choose();
+  });
+  gridContextMenu.append(btn);
+}
+
+const LEVELS_BY_HAND = ['guest safe', 'safe', 'suggestive', 'nudity', 'explicit'];
+
+function appendLevelChoices(path) {
+  const title = document.createElement('div');
+  title.className = 'context-menu-title';
+  title.textContent = 'NSFW level';
+  gridContextMenu.append(title);
+  const current = mediaFilter.levelOf(labelsFor(path));
+  for (const [key, label] of mediaFilter.LEVELS) {
+    if (LEVELS_BY_HAND.includes(key)) appendMenuChoice(label, key === current, () => setLabelByHand(path, 'level', key));
+  }
+}
+
+const fieldOf = field => (field === 'type' ? 'category' : field);
+
+// Put a label on the record this window holds, and take the image off the board if the view or the ticked
+// types no longer have a place for it. Returns what undoing the removal needs.
+function applyLabelByHand(path, field, value) {
+  const image = categorizedImageFor(path);
+  if (!image) return null;
+  if (field === 'type') applyLocalCategoryChange(path, value);
+  else image[field] = value;
+  renderCategoriesPanel();
+  refreshVeils();
+  refreshAccessibleNames();
+  const leaves = labelDecidesPool(path) ? !inCategoryFilter(image) : !mayShowInSet(image);
+  return leaves && appSettings.instantFilterCategorized ? removeDisplayedImage(path) : null;
+}
+
+async function setLabelByHand(path, field, value) {
+  const root = state.categorizedRoot;
+  if (!root) return;
+  const previous = labelsFor(path)[fieldOf(field)];
+  try {
+    const before = await window.viewerAPI.setImageLabel(root, path, field, value);
+    const removal = applyLabelByHand(path, field, value);
+    pushUndo({ type: 'label', path, root, field, before, previous, removal });
+    const label = field === 'type' ? value : mediaFilter.LEVELS.find(([key]) => key === value)[1];
+    showToast(removal ? `Set to ${label} — hidden` : `Set to ${label}`);
+  } catch (error) {
+    console.error('Failed to set the label:', error);
+    showToast(typeof error === 'string' && error ? error : 'Failed to set the label');
+  }
 }
 
 // Reflect a category change locally so counts and the filter panel update
@@ -4473,7 +4858,16 @@ function restoreToHistory(hits, path) {
 }
 
 // Pick a fresh image from the current pool that isn't already on screen.
-function pickReplacementImage(shownPaths) {
+// `index` is the slot it goes into: a tall or a wide cell gets another image of its shape where one is known.
+function pickReplacementImage(shownPaths, index) {
+  const layout = state.displayedLayout;
+  const shape = BoardLayout.shapeAt(layout, index);
+  if (shape === 'tall' || shape === 'wide') {
+    const cellAspect = boardCellAspect(layout.cols, layout.rows);
+    const fitting = state.allImages
+      .filter(({ path }) => !shownPaths.has(path) && imageShapes.has(path) && bigCellFor(path, cellAspect) === shape);
+    if (fitting.length) return fitting[Math.floor(Math.random() * fitting.length)].path;
+  }
   return pickRandom(1, shownPaths)[0] || null;
 }
 
@@ -4497,7 +4891,7 @@ function removeDisplayedImage(path) {
   clearSlideshowPreload();
   if (slotIndex === -1) return removal;
   const shown = new Set(state.displayedSlots.filter(Boolean));
-  state.displayedSlots[slotIndex] = pickReplacementImage(shown);
+  state.displayedSlots[slotIndex] = pickReplacementImage(shown, slotIndex);
   renderGrid(state.displayedSlots);
   syncHistoryHead();
   rescheduleSlideshowTick();
@@ -4565,6 +4959,20 @@ async function runNextUndo() {
   if (entry.type === 'hide') {
     restoreRemovedImage(entry.removal);
     showToast(`Unhid ${baseName(entry.path)}`);
+    return;
+  }
+
+  if (entry.type === 'label') {
+    try {
+      await window.viewerAPI.setImageLabel(entry.root, entry.path, entry.field, '', entry.before);
+      applyLabelByHand(entry.path, entry.field, entry.previous);
+      if (entry.removal) restoreRemovedImage(entry.removal);
+      showToast('Label put back');
+    } catch (error) {
+      console.error('Failed to undo the label:', error);
+      pushUndo(entry);
+      showToast('Failed to undo');
+    }
     return;
   }
 
@@ -4677,6 +5085,28 @@ function setMergeRatio(ratio, { rebuild = true } = {}) {
   return next;
 }
 
+// Changes how many tall and wide cells a board gets, and shows it at once, as the merge settings do.
+function setBigCells(changes, said) {
+  const changed = Object.keys(changes).some(key => state[key] !== changes[key]);
+  Object.assign(state, changes);
+  syncMergeControls();
+  if (changed) {
+    if (state.allImages.length) refresh();
+    announce(said);
+  }
+  persistSettings();
+}
+
+function setTallCells(choice) {
+  const tallCells = TALL_CELL_CHOICES.includes(String(choice)) ? String(choice) : 'auto';
+  setBigCells({ tallCells }, tallCells === 'off' ? 'Tall cells off' : `Tall cells: ${tallCells === 'auto' ? 'when a portrait comes up' : `at least ${tallCells}`}`);
+}
+
+function setWideCells(most) {
+  const wideCells = clamp(Math.round(Number(most)) || 0, 0, MAX_WIDE_CELLS);
+  setBigCells({ wideCells }, wideCells ? `Wide cells: up to ${wideCells}` : 'Wide cells off');
+}
+
 // What the slider means on the CURRENT board size, in the units the setting is actually felt in.
 // The maximum moves with the image count (4 on a 16-position board, 1 on a 9-position one), so a
 // bare percentage says very little on its own — and the range, not the average, is the point: the
@@ -4684,10 +5114,11 @@ function setMergeRatio(ratio, { rebuild = true } = {}) {
 function mergeDetailText() {
   const max = maxMergesFor(state.imageCount);
   if (!max) return `a ${state.imageCount}-image board has no room for a larger cell`;
-  if (!state.mergeEnabled || state.mergeRatio <= 0) return `all ${state.imageCount} cells the same size`;
-  if (state.mergeRatio >= 100) {
-    return `always ${max} merged — ${state.imageCount - max * (MERGE_SPAN * MERGE_SPAN - 1)} large images per set`;
+  if (!state.mergeEnabled || state.mergeRatio <= 0) {
+    const expected = expectedSlotCount();
+    return expected === state.imageCount ? `all ${state.imageCount} cells the same size` : `none merged — about ${expected} images per set`;
   }
+  if (state.mergeRatio >= 100) return `always ${max} merged — about ${expectedSlotCount()} images per set`;
   const typical = Math.round((max * state.mergeRatio) / 100);
   return `0–${max} merged per set, typically ${typical}`
     + ` — about ${expectedSlotCount()} images instead of ${state.imageCount}`;
@@ -4715,6 +5146,8 @@ function syncMergeControls() {
   document.getElementById('merge-ratio-unit').hidden = !merging;
   mergeRatioSlider.setAttribute('aria-valuetext', `${state.mergeRatio} percent — ${detail}`);
 
+  mergePanelTall.value = state.tallCells;
+  mergePanelWide.value = String(state.wideCells);
   mergePanelToggle.checked = state.mergeEnabled;
   mergePanelSlider.disabled = !state.mergeEnabled;
   if (mergePanelSlider.value !== String(state.mergeRatio)) mergePanelSlider.value = state.mergeRatio;
@@ -4796,7 +5229,9 @@ function setDisplayMode(mode) {
   hist.stack = [];
   hist.pos   = -1;
   syncModeButtons();
-  if (state.allImages.length) refresh();
+  // A random board leaves images out that are not fully checked; by date they are there, blurred.
+  if ((state.browseMode === 'categorized' || usesBlendPool()) && hasCategorizedScan()) applyView();
+  else if (state.allImages.length) refresh();
   persistSettings();
 }
 
@@ -5156,6 +5591,7 @@ function zoomFillGlobals() {
 // path here is the one that existed before.
 const imageCrops = new Map();     // path -> crop, or null for an image with no UI on it
 const wantedCrops = new Set();    // paths this window has asked about
+const imageExtras = new Map();    // path -> { picture, face }: where the main picture and the biggest face are
 const readyImages = new Set();    // paths known to show without UI, in every source
 const imageCuts = new WeakMap();  // img -> { key, w, h, x, y, resting }
 let cropLookup = null;
@@ -5171,8 +5607,23 @@ function shownSize(img) {
   return imageCuts.get(img) || { w: img.naturalWidth, h: img.naturalHeight };
 }
 
-function updateImageCut(img, cell, coverMode) {
+// What to cut for this cell, or null. In a tall cell the upright picture inside a wide one; and in both big
+// cells the face stays in view, because a cut that long and narrow would often go through it.
+function cellCrop(img, shape) {
   const crop = imageCrop(img);
+  const extras = appSettings.autoCropUi && imageExtras.get(img.getAttribute('data-src'));
+  if (!extras || (shape !== 'tall' && shape !== 'wide') || !img.naturalWidth) return { crop, keep: null };
+  const [w, h] = [img.naturalWidth, img.naturalHeight];
+  const all = crop || AutoCrop.whole(w, h);
+  const upright = shape === 'tall' ? AutoCrop.portraitPart(all, extras.picture) : null;
+  const [x, y, fw, fh] = (extras.face || []).map((v, i) => (v / 100) * (i % 2 ? h : w));
+  const keep = extras.face ? [x, y, x + fw, y + fh] : null;
+  return { crop: upright || (keep ? all : crop), keep };
+}
+
+function updateImageCut(img, cell, coverMode) {
+  const shape = cellShape(cell);
+  const { crop, keep } = cellCrop(img, shape);
   if (!crop) {
     if (imageCuts.delete(img)) img.style.objectViewBox = '';
     return null;
@@ -5182,10 +5633,10 @@ function updateImageCut(img, cell, coverMode) {
     const rect = cell.getBoundingClientRect();
     if (rect.width && rect.height) aspect = rect.width / rect.height;
   }
-  const key = `${img.getAttribute('data-src')}|${aspect.toFixed(3)}`;
+  const key = `${img.getAttribute('data-src')}|${aspect.toFixed(3)}|${shape}|${crop.frame}|${keep}`;
   const known = imageCuts.get(img);
   if (known && known.key === key) return known;
-  const { rect, x, y } = AutoCrop.solve(crop, aspect);
+  const { rect, x, y } = AutoCrop.solve(crop, aspect, keep);
   const cut = { key, w: rect[2] - rect[0], h: rect[3] - rect[1], x, y, resting: null };
   imageCuts.set(img, cut);
   img.style.objectViewBox = AutoCrop.viewBox(rect, crop.w, crop.h);
@@ -5232,9 +5683,18 @@ function setAutoCropPreferReady(enabled) {
   persistSettings();
 }
 
+// Everything a look-up or a run says about one image.
+function noteCropView({ path, known, crop, picture, face }) {
+  // A run knows nothing about faces, and an image not looked at yet may still have one.
+  const extras = imageExtras.get(path) || {};
+  imageExtras.set(path, { picture: picture || extras.picture || null, face: face || extras.face || null });
+  measuredCuts.delete(path);
+  if (known) noteImageCrop(path, crop);
+}
+
 function noteImageCrop(path, crop) {
   imageCrops.set(path, crop);
-  if (!crop) return;
+  if (!crop && !imageExtras.get(path)?.face && !imageExtras.get(path)?.picture) return;
   for (const img of imageGrid.querySelectorAll('img')) {
     if (img.getAttribute('data-src') !== path || !img.naturalWidth) continue;
     const cell = img.closest('.grid-cell');
@@ -5249,8 +5709,8 @@ function requestAutoCrops(slots, { nextBoard = false } = {}) {
   const paths = [...new Set(slots)].filter(path => path && !imageCrops.has(path));
   if (!paths.length) return;
   paths.forEach(path => wantedCrops.add(path));
-  const lookup = window.viewerAPI.autocropGet(paths, { nextBoard })
-    .then(views => views.forEach(view => { if (view.known) noteImageCrop(view.path, view.crop); }))
+  const lookup = window.viewerAPI.autocropGet(paths, { nextBoard, root: state.categorizedRoot })
+    .then(views => views.forEach(noteCropView))
     .catch(error => console.error('Auto-crop lookup failed:', error))
     .finally(() => { if (cropLookup === lookup) cropLookup = null; });
   if (!nextBoard) cropLookup = lookup;
@@ -5258,6 +5718,7 @@ function requestAutoCrops(slots, { nextBoard = false } = {}) {
 
 function setAutoCropUi(enabled) {
   appSettings.autoCropUi = !!enabled;
+  measuredCuts.clear();
   syncAutoCropControls();
   applyZoomFillToImages();
   requestAutoCrops(state.displayedSlots);
@@ -5576,12 +6037,18 @@ async function persistSettings() {
       // across every browse-mode switch.
       mergeCellsEnabled: state.mergeEnabled,
       mergeCellsRatio:   state.mergeRatio,
+      tallPortraits:     state.tallCells !== 'off',
+      tallCells:         state.tallCells,
+      wideCells:         state.wideCells,
       startupBrowseMode: appSettings.startupBrowseMode,
       startupFolder:     null,
       startupMultiFolders: appSettings.startupMultiFolders,
       startupMultiFolderFilter: appSettings.startupMultiFolderFilter,
       startupCategorizedRoot: appSettings.startupCategorizedRoot,
       startupCategorizedCategoryFilter: appSettings.startupCategorizedCategoryFilter,
+      startupView: appSettings.startupView,
+      typesTicked: appSettings.typesTicked,
+      typesKnown: appSettings.typesKnown,
       imageCount:        state.imageCount,
       emptyCount:        state.emptyCount,
       displayMode:       state.displayMode,
@@ -5751,6 +6218,8 @@ btnOpenEmpty.addEventListener('click', e => {
   if (state.browseMode === 'categorized' && hasCategorizedScan()) {
     e.stopPropagation();
     setFolderPanelOpen(true);
+  } else if (!state.allImages.length && state.looseImages.length && ['multi', 'favorites'].includes(state.browseMode)) {
+    setViewPanelOpen(true);
   } else {
     addMultiFolder();
   }
@@ -5777,6 +6246,8 @@ mergeRatioSlider.addEventListener('change', () => {
 // The folder-panel copy. Both write through the same setters, so whichever one you touch the other
 // follows — syncMergeControls() repaints both off `state`, never off the widget that moved.
 mergePanelToggle.addEventListener('change', () => setMergeEnabled(mergePanelToggle.checked));
+mergePanelTall.addEventListener('change', () => setTallCells(mergePanelTall.value));
+mergePanelWide.addEventListener('change', () => setWideCells(mergePanelWide.value));
 mergePanelSlider.addEventListener('input', () => setMergeRatio(mergePanelSlider.value, { rebuild: false }));
 mergePanelSlider.addEventListener('change', () => setMergeRatio(mergePanelSlider.value));
 categoriesSelectAll.addEventListener('click', () => setAllCategorizedCategories(true));
@@ -6178,6 +6649,46 @@ new ResizeObserver(scheduleZoomFillReflow).observe(imageGrid);
 window.addEventListener('resize', scheduleZoomFillReflow);
 
 // ==============================
+// View: what is shown, blurred or hidden
+// ==============================
+const btnView = document.getElementById('btn-view');
+const viewPanel = document.getElementById('view-panel');
+const viewControls = mediaViewPanel.create(viewPanel, {
+  classes: { row: 'folder-panel-option', select: 'settings-select', group: 'folder-panel-group', title: 'folder-panel-title', preset: 'folder-mode-tab', button: 'folder-panel-btn' },
+  onChange: setView,
+  onSave: async () => {
+    appSettings.startupView = mediaFilter.normalize(state.view);
+    syncViewPanel();
+    await persistSettings();
+    showToast('New windows open with this view');
+  },
+});
+btnView.addEventListener('click', () => setViewPanelOpen(!viewPanel.classList.contains('open')));
+document.addEventListener('pointerdown', event => {
+  if (!viewPanel.contains(event.target) && !btnView.contains(event.target)) setViewPanelOpen(false);
+});
+document.addEventListener('keyup', event => {
+  if (event.key === 'b' || event.key === 'B') document.body.classList.remove('reveal-held');
+});
+window.addEventListener('blur', () => document.body.classList.remove('reveal-held'));
+
+function syncViewPanel() {
+  btnView.textContent = mediaViewPanel.summary(state.view);
+  viewControls.sync(state.view, appSettings.startupView);
+}
+
+function setViewPanelOpen(open) {
+  viewPanel.classList.toggle('open', open);
+  btnView.setAttribute('aria-expanded', String(open));
+  if (!open) return;
+  setFolderPanelOpen(false);
+  const box = btnView.getBoundingClientRect();
+  viewPanel.style.left = `${Math.max(6, Math.min(box.left, window.innerWidth - viewPanel.offsetWidth - 6))}px`;
+}
+
+syncViewPanel();
+
+// ==============================
 // Keyboard shortcuts
 // ==============================
 document.addEventListener('keydown', e => {
@@ -6231,6 +6742,17 @@ document.addEventListener('keydown', e => {
   if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
     recenterAllManualZoom();
+    return;
+  }
+
+  // V — the View panel; B held — see through the blur
+  if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    setViewPanelOpen(!viewPanel.classList.contains('open'));
+    return;
+  }
+  if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.metaKey) {
+    document.body.classList.add('reveal-held');
     return;
   }
 
@@ -6406,11 +6928,18 @@ function finishStartupLoadingAfterFirstImage() {
 // the same. Category safety is enforced here: SIV can never surface a blocked
 // category (Explicit), and setAgentSafe(true) extends that guarantee to the
 // whole window (human UI included) for the session.
+function withoutBlockedLevels(view) {
+  const levels = { ...view.levels };
+  for (const key of AGENT_BLOCKED_LEVELS) levels[key] = 'hide';
+  return { ...view, levels };
+}
+
 window.SIV = {
-  version: '1.8',
+  version: '1.11',
 
   // --- introspection ---
-  blockedCategories: () => [...AGENT_BLOCKED_CATEGORIES],
+  // Levels, whatever the image is filed under.
+  blockedLevels: () => [...AGENT_BLOCKED_LEVELS],
   isAgentSafe: () => state.agentSafe,
   getState() {
     // `showing` must mean what is on the grid, which after an arrow-back is an older set than the
@@ -6423,9 +6952,12 @@ window.SIV = {
       imageCount: state.imageCount,
       shown: state.displayedSlots.filter(Boolean).length,
       categories: state.categorizedCategories.map(c => ({
-        name: c.name, count: c.count, blocked: isAgentBlocked(c.name),
+        name: c.name, count: c.count,
       })),
       filter: [...state.categorizedCategoryFilter],
+      typesInUse: state.types.length > 0,
+      // What is shown, blurred or hidden: NSFW level by level, people, streamers, amount of text.
+      view: { ...state.view, levels: { ...state.view.levels }, preset: mediaFilter.presetOf(state.view) },
       // Favorites are global and path-keyed, so this describes the whole collection whatever mode
       // is up; `showing` is only meaningful while browseMode is 'favorites'.
       favorites: {
@@ -6460,6 +6992,17 @@ window.SIV = {
         cells: state.displayedSlots.length,
         expectedCells: expectedSlotCount(),
       },
+      // Cells two positions high, for portrait images: 'off', 'auto' or at least that many per board. And
+      // cells two positions wide, up to `most` per board. `cells` is how many the board has.
+      tall: {
+        enabled: state.tallCells !== 'off',
+        choice: state.tallCells,
+        cells: state.displayedLayout ? state.displayedLayout.tall : 0,
+      },
+      wide: {
+        most: state.wideCells,
+        cells: state.displayedLayout ? state.displayedLayout.wide : 0,
+      },
       // UI cropping. `pending` images on the board have not been looked at yet and show whole.
       autoCrop: {
         enabled: appSettings.autoCropUi,
@@ -6486,6 +7029,7 @@ window.SIV = {
   // hears plus a viewport rect (so an agent can crop a screenshot to one tile).
   // Awaits OCR so `ocr`/`name` are populated.
   async getShown() {
+    await pendingBoard;
     await enrichAccessibleOcr();
     const cells = [...imageGrid.querySelectorAll('.grid-cell')];
     const total = cells.length;
@@ -6499,13 +7043,17 @@ window.SIV = {
         of: total,
         // Merged cells make the tiles differ in size, which `rect` already shows but only by
         // comparison — this states it, so one tile read on its own is still self-describing.
-        large: cellSpan(cell) > 1,
+        large: cellShape(cell) === 'large',
+        tall: cellShape(cell) === 'tall',
+        wide: cellShape(cell) === 'wide',
         path,
         filename: baseName(path),
         category: usesCategorizedRoot() ? categoryForPath(path) : null,
         favorite: isFavorite(path),
         favoriteLists: [...favoriteListsFor(path)],
-        ocr: ocrTextCache.get(path) || '',
+        blurred: isVeiled(path),
+        level: mediaFilter.levelOf(labelsFor(path)),
+        ocr: isVeiled(path) ? '' : ocrTextCache.get(path) || '',
         name: accessibleImageName(cell, path),
         rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
       };
@@ -6566,13 +7114,26 @@ window.SIV = {
   // --- merged cells (composes with every browse mode) ---
   // On/off, and the 0-100 propensity in the same 5% steps the slider uses. Both re-deal the board,
   // so `merged` in the returned state describes what is on screen, not what was asked for.
-  setMergeEnabled(enabled) {
+  async setMergeEnabled(enabled) {
     setMergeEnabled(!!enabled);
+    await pendingBoard;
     return this.getState().merge;
   },
-  setMergeRatio(ratio) {
+  async setMergeRatio(ratio) {
     setMergeRatio(Number(ratio));
+    await pendingBoard;
     return this.getState().merge;
+  },
+  // 'off', 'auto', or '1' to '3' for at least that many. `true` and `false` do as before.
+  async setTallPortraits(choice) {
+    setTallCells(choice === true ? 'auto' : choice === false ? 'off' : choice);
+    await pendingBoard;
+    return this.getState().tall;
+  },
+  async setWideCells(most) {
+    setWideCells(most);
+    await pendingBoard;
+    return this.getState().wide;
   },
 
   // --- UI cropping ---
@@ -6617,19 +7178,24 @@ window.SIV = {
     return this.getState();
   },
 
-  // --- category control (always allowlist-enforced) ---
+  // --- what is shown (the blocked levels cannot be turned on from here) ---
   setAgentSafe,
+  setView(changes = {}) {
+    setView(withoutBlockedLevels(changes));
+    return this.getState().view;
+  },
   setCategories(names) {
     const wanted = (Array.isArray(names) ? names : [])
-      .filter(n => state.categorizedCategories.some(c => c.name === n) && !isAgentBlocked(n));
+      .filter(n => state.categorizedCategories.some(c => c.name === n));
     state.categorizedCategoryFilter = new Set(wanted);
+    state.view = mediaFilter.normalize(withoutBlockedLevels(state.view));
     applyCategorizedFilter();
     return [...state.categorizedCategoryFilter];
   },
-  // Select every category except the blocked ones — the safe "show me everything".
+  // Every category, and none of the blocked levels — the safe "show me everything".
   selectAllSafe() {
-    const names = state.categorizedCategories.map(c => c.name).filter(n => !isAgentBlocked(n));
-    state.categorizedCategoryFilter = new Set(names);
+    state.categorizedCategoryFilter = new Set(state.categorizedCategories.map(c => c.name));
+    state.view = mediaFilter.normalize(withoutBlockedLevels(state.view));
     applyCategorizedFilter();
     return [...state.categorizedCategoryFilter];
   },
@@ -6685,6 +7251,9 @@ armStartupWatchdog();
     state.favoritesList = typeof s.favoritesList === 'string' && s.favoritesList.trim()
       ? s.favoritesList
       : null;
+    // A file from before the choice had a plain on or off.
+    state.tallCells = TALL_CELL_CHOICES.includes(s.tallCells) ? s.tallCells : s.tallPortraits === false ? 'off' : '1';
+    state.wideCells = clamp(s.wideCells ?? 2, 0, MAX_WIDE_CELLS);
     state.mergeEnabled = !!s.mergeCellsEnabled;
     state.mergeRatio = clamp(Math.round((s.mergeCellsRatio ?? 50) / 5) * 5, 0, 100);
     state.slideshowDuration = Math.max(1000, s.slideshowDuration || 5000);
@@ -6731,6 +7300,12 @@ armStartupWatchdog();
       ? s.startupCategorizedCategoryFilter
       : [];
 
+    appSettings.startupView = s.startupView || null;
+    appSettings.typesTicked = !!s.typesTicked;
+    appSettings.typesKnown = Array.isArray(s.typesKnown) ? s.typesKnown : [];
+    state.view = mediaFilter.normalize(appSettings.startupView);
+    syncViewPanel();
+
     // Sync UI without triggering refresh/persist
     countDisplayEl.textContent   = state.imageCount;
     emptyDisplayEl.textContent   = state.emptyCount;
@@ -6751,9 +7326,9 @@ armStartupWatchdog();
       loadReadyImages().catch(error => console.error('Failed to load ready images:', error)),
       new Promise(done => setTimeout(done, 1000)),
     ]);
-    window.viewerAPI.onAutocropResult(({ path, crop, clean }) => {
-      if (clean) readyImages.add(path);
-      if (wantedCrops.has(path)) noteImageCrop(path, crop);
+    window.viewerAPI.onAutocropResult(view => {
+      if (view.clean) readyImages.add(view.path);
+      if (wantedCrops.has(view.path)) noteCropView(view);
     }).catch(error => console.error('Failed to listen for crops:', error));
     window.viewerAPI.onAutocropSitting(minutes => onAutocropSitting(minutes)
       .catch(error => console.error('Auto-crop sitting failed:', error)));
@@ -6819,10 +7394,12 @@ armStartupWatchdog();
     syncNavButtons();
   }
 
+  await pendingBoard;
   if (state.allImages.length) finishStartupLoadingAfterFirstImage();
   else clearStartupOverlay();
 
   startupDone = true;
+  if (typesUnsaved) persistSettings();
   if (shouldAutoStartSlideshow() && state.allImages.length) {
     startSlideshow();
   }
