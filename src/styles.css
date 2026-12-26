@@ -1278,6 +1278,11 @@ body.ui-hidden #settings-panel {
   transition: background 0.1s;
 }
 
+#animation-menu {
+  display: grid;
+  gap: 5px;
+}
+
 .settings-btn:hover {
   background: var(--btn-active);
 }

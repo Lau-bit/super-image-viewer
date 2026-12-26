@@ -1419,6 +1419,7 @@ function renderGrid(slots, options = {}) {
   // Menu actions capture the image path present when the menu opens. Any grid
   // render can replace that image, so dismiss the menu before changing cells.
   closeGridContextMenu({ restoreFocus: true });
+  boardMotion.clear();
   const stagger = !!options.stagger && !prefersReducedMotion();
   const renderToken = ++state.gridRenderToken;
   const layout = state.displayedLayout && state.displayedLayout.cells.length === slots.length
@@ -2116,7 +2117,8 @@ function showPreparedBoard(plan) {
   state.chronoOffset = plan.chronoOffset;
   state.displayedSlots = [...plan.slots];
   state.displayedLayout = plan.layout || null;
-  renderGrid(state.displayedSlots, { stagger: state.slideshow });
+  if (state.slideshow) renderGrid(state.displayedSlots, { stagger: true });
+  else boardMotion.wave(() => renderGrid(state.displayedSlots));
   pushHistory(state.displayedSlots, state.chronoOffset);
   rescheduleSlideshowTick();
   if (!state.slideshow) announce(`New set — ${plan.slots.filter(Boolean).length} images`);
@@ -2160,7 +2162,8 @@ function showDrawnBoard(draw, options) {
   noteBoard(draw.worldId, options.rotate || options.isNew);
   state.displayedSlots = slots;
   state.displayedLayout = layout;
-  renderGrid(slots, options);
+  if (!state.slideshow && (options.rotate || options.isNew)) boardMotion.wave(() => renderGrid(slots, options));
+  else renderGrid(slots, options);
   pushHistory(slots, state.chronoOffset);
   rescheduleSlideshowTick();
   // Slideshow advances silently; an explicit new set is announced.
@@ -3013,7 +3016,8 @@ async function toggleFavorite(path) {
   if (!await applyFavoriteChange(() => window.viewerAPI.setFavorite(path, nowFavorite), { path })) {
     return;
   }
-  showToast(nowFavorite
+  // The frame round the tile says it; words when there is none to draw round.
+  if (!nowFavorite || !boardMotion.favorited(path)) showToast(nowFavorite
     ? 'Favorited'
     : (listed.length ? `Removed from favorites (was in ${listed.join(', ')})` : 'Removed from favorites'));
   announce(`${baseName(path)} ${nowFavorite ? 'favorited' : 'removed from favorites'}`);
@@ -6467,6 +6471,11 @@ btnEmptyDec.addEventListener('click', () => bumpEmpty(false));
 btnEmptyInc.addEventListener('click', () => bumpEmpty(true));
 emptyDisplayEl.addEventListener('click', () =>
   startInlineEdit(emptyDisplayEl, state.emptyCount, 0, state.imageCount - 1, setEmptyCount));
+
+motion.menu(document.getElementById('animation-menu'), [
+  { id: 'favorite', label: 'Favorite frame', title: 'Favoriting an image draws a frame round its tile, instead of a message' },
+  { id: 'wave', label: 'New set wave', title: 'The images of a new set come in as one quick wave. Not in a slideshow' },
+], 'settings-btn');
 
 btnModeRandom.addEventListener('click', () => setDisplayMode('random'));
 btnModeChrono.addEventListener('click', () => setDisplayMode('chrono'));
