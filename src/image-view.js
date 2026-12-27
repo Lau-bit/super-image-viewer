@@ -28,24 +28,27 @@ const MAX_SCALE = 20;
 let scale = 1;
 let panX = 0;
 let panY = 0;
+let glide = null;
 
-function applyTransform(animate = false) {
-  if (animate) {
-    img.style.transition = 'transform 0.3s ease-out';
-    img.addEventListener('transitionend', () => {
-      img.style.transition = '';
-    }, { once: true });
-  } else {
-    img.style.transition = '';
-  }
+function applyTransform() {
+  glide?.cancel();
   img.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
 }
 
 function recenter() {
+  if (!isZoomed()) {
+    frameFlash.centered(document.body);
+    return;
+  }
+  const from = img.style.transform;
   scale = 1;
   panX = 0;
   panY = 0;
-  applyTransform(true);
+  applyTransform();
+  if (frameFlash.isOn('glide')) {
+    glide = img.animate({ transform: [from, img.style.transform] }, { duration: 300, easing: 'ease-out' });
+  }
+  frameFlash.flash(document.body);
 }
 
 function zoomAt(clientX, clientY, factor) {
@@ -58,7 +61,8 @@ function zoomAt(clientX, clientY, factor) {
   applyTransform();
 }
 
-const isZoomed = () => scale !== 1 || panX !== 0 || panY !== 0;
+// Zooming in and back out leaves a rounding error, which is no zoom.
+const isZoomed = () => Math.abs(scale - 1) > 0.002 || Math.abs(panX) > 0.5 || Math.abs(panY) > 0.5;
 
 function showError(message) {
   document.body.classList.add('load-error');
@@ -478,7 +482,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
       copyImageToClipboard();
-    } else {
+    } else if (!e.repeat) {
       recenter();
     }
   }

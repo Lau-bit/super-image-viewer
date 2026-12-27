@@ -175,8 +175,21 @@ body.favorited #favorite-badge {
   color: var(--s-text, #fff);
 }
 
-#context-menu .favorite-item.current {
-  color: #ffd166;
+/* The same colours as in the grid's menu (styles.css). */
+#menu-favorite    { --action: #ffd166; }
+#menu-low-quality { --action: #ff8078; }
+
+#context-menu #menu-favorite,
+#context-menu #menu-low-quality {
+  background: color-mix(in srgb, var(--action) 14%, transparent);
+  box-shadow: inset 3px 0 0 var(--action);
+  color: var(--action);
+  font-weight: 600;
+}
+
+#context-menu #menu-favorite:hover,
+#context-menu #menu-low-quality:hover {
+  background: color-mix(in srgb, var(--action) 30%, transparent);
 }
 
 #menu-favorite-lists {
@@ -189,12 +202,11 @@ body.favorited #favorite-badge {
 }
 
 #menu-favorite-lists .menu-title {
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--s-mute, #888);
-  padding: 5px 10px 4px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--s-text, #f2f2f2);
+  padding: 9px 10px 4px;
 }
 
 /* Name left, check right — the grid menu's list rows. */

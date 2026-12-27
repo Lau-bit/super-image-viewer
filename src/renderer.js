@@ -4,7 +4,7 @@
 // Constants
 // ==============================
 const HISTORY_MAX   = 50;
-const UNDO_MAX      = 20;
+const UNDO_MAX      = 50;
 const COUNT_PRESETS = [4, 6, 8, 9, 12, 16, 20, 25, 32, 40, 49, 64, 81, 99];
 const ZOOM_BIAS_REPEAT_MS = 1000 / 24;
 const ZOOM_BIAS_HOLD_DELAY_MS = 180;
@@ -15,7 +15,10 @@ const ZOOM_FILL_PRESETS = { fill: ZOOM_FILL_COVER_AT, 1: 25, 2: 58, 3: 75 };
 const ZOOM_FILL_PARTIAL_MAX_SCALE = 1.12;
 const ZOOM_FILL_MAX_SCALE = 1.32;
 const MANUAL_ZOOM_MAX = 4;
-const MANUAL_DRAG_THRESHOLD_PX = 4;
+// A press that moves less than this is a click (opens the image), not a pan. Wide enough for the
+// slip of a quick click, which used to nudge the image instead of opening it.
+const MANUAL_PAN_DEADZONE_PX = 12;
+const REORDER_DRAG_THRESHOLD_PX = 4;
 const MANUAL_WHEEL_ZOOM_FACTOR = 0.0015;
 const SLIDESHOW_PRELOAD_LEAD_MS = 1200;
 // With auto-crop on, the next board is prepared this long after a board lands, slideshow or not
@@ -224,12 +227,13 @@ const NO_TYPE = 'Not sorted yet';
 // Per-image manual pan/zoom override (grid only) — keyed by <img> so it's
 // automatically dropped once that element is discarded (new image in slot).
 const imageManualZoom = new WeakMap(); // img -> { scale, tx, ty }
+const imageGlides = new WeakMap();     // img -> its recenter animation
 let hoveredCell = null;
 let lastManualZoomCell = null;
 let manualZoomActiveCount = 0;
 
 function setImageManualZoom(img, value) {
-  img.style.transition = '';
+  imageGlides.get(img)?.cancel();
   if (!imageManualZoom.has(img)) manualZoomActiveCount++;
   imageManualZoom.set(img, value);
 }
@@ -240,32 +244,9 @@ function deleteImageManualZoom(img) {
   }
 }
 
-function clearImageManualZoom(img, animate = false) {
+function clearImageManualZoom(img) {
   const cell = img.closest('.grid-cell');
-
-  if (animate && imageManualZoom.has(img)) {
-    const resetManual = { scale: 1, tx: 0, ty: 0, resetting: true };
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      if (imageManualZoom.get(img) !== resetManual) return;
-      finished = true;
-      img.style.transition = '';
-      deleteImageManualZoom(img);
-      if (cell === lastManualZoomCell) lastManualZoomCell = null;
-      cell?.classList.remove('manual-zoom');
-      img.style.objectFit = '';
-      img.style.transform = '';
-      if (cell) applyZoomFillToCell(cell);
-    };
-
-    img.style.transition = 'transform 0.3s ease-out';
-    img.addEventListener('transitionend', finish, { once: true });
-    setTimeout(finish, 360);
-    imageManualZoom.set(img, resetManual);
-    return;
-  }
-
+  imageGlides.get(img)?.cancel();
   deleteImageManualZoom(img);
   if (cell === lastManualZoomCell) lastManualZoomCell = null;
   cell?.classList.remove('manual-zoom');
@@ -1269,8 +1250,10 @@ function lockImage(path) {
   // The warmed-up next slideshow set was planned without this lock.
   clearSlideshowPreload();
   scheduleSlideshowPreload();
+  // The frame round the tile says it; words when there is none to draw round.
+  const drawn = boardMotion.locked(path);
   filePreviouslyPinned(path).then(filed => {
-    showToast(filed ? `Locked · filed under “${PREVIOUSLY_PINNED_CATEGORY}”` : 'Locked');
+    (drawn ? announce : showToast)(filed ? `Locked · filed under “${PREVIOUSLY_PINNED_CATEGORY}”` : 'Locked');
   });
 }
 
@@ -1283,7 +1266,7 @@ function unlockImage(path) {
   refreshLockedCellDecorations();
   clearSlideshowPreload();
   scheduleSlideshowPreload();
-  showToast('Unlocked');
+  (boardMotion.unlocked(path) ? announce : showToast)('Unlocked');
 }
 
 function toggleLock(path) {
@@ -1424,6 +1407,7 @@ function renderGrid(slots, options = {}) {
   // render can replace that image, so dismiss the menu before changing cells.
   closeGridContextMenu({ restoreFocus: true });
   boardMotion.clear();
+  frameFlash.clear();
   const stagger = !!options.stagger && !prefersReducedMotion();
   const renderToken = ++state.gridRenderToken;
   const layout = state.displayedLayout && state.displayedLayout.cells.length === slots.length
@@ -1679,9 +1663,9 @@ async function enrichAccessibleOcr() {
 }
 
 // ==============================
-// Tile reordering (Ctrl-drag)
+// Tile reordering (Ctrl-drag or Shift-drag)
 // ==============================
-// Ctrl/Cmd + drag picks up a tile and drops it on another to swap their grid
+// Ctrl/Cmd/Shift + drag picks up a tile and drops it on another to swap their grid
 // positions; plain drag still pans within the cell. A locked tile reorders like
 // any other — when it lands, its lock remembers the new slot, so the new
 // position also sticks through later refreshes.
@@ -1759,13 +1743,35 @@ function commitReorder(sourceCell, targetCell) {
   const slots = state.displayedSlots;
   if (from === -1 || to === -1 || from === to) return;
   if (from >= slots.length || to >= slots.length) return;
+  swapSlots(from, to);
+  // What each slot holds now, on this board: undo only fits while that is still so.
+  pushUndo({ type: 'swap', board: hist.stack[hist.pos], from, to, atFrom: slots[from], atTo: slots[to] });
+}
+
+function swapSlots(from, to) {
+  const slots = state.displayedSlots;
+  const cells = [...imageGrid.querySelectorAll('.grid-cell')];
+  const [a, b] = [cells[from], cells[to]];
+  // The images themselves change cells: nothing loads again, and a pan or zoom goes along.
+  const [imgA, imgB] = [a.querySelector('img'), b.querySelector('img')];
+  if (imgA) b.appendChild(imgA);
+  if (imgB) a.appendChild(imgB);
+  for (const cell of [a, b]) cell.classList.remove('manual-zoom');
+  if (lastManualZoomCell === a) lastManualZoomCell = b;
+  else if (lastManualZoomCell === b) lastManualZoomCell = a;
   [slots[from], slots[to]] = [slots[to], slots[from]];
   let lockChanged = restickLockAt(from);
   lockChanged = restickLockAt(to) || lockChanged;
   if (lockChanged) persistLockedImages();
   renderGrid(slots);
+  boardMotion.swapped(a, b);
   syncHistoryHead();               // keep the current set's history entry in sync
   if (state.slideshow) rescheduleSlideshowTick();
+}
+
+function canUndoSwap({ board, from, to, atFrom, atTo }) {
+  const slots = state.displayedSlots;
+  return board === hist.stack[hist.pos] && slots[from] === atFrom && slots[to] === atTo;
 }
 
 // Wires per-cell drag-to-pan / wheel-to-zoom / click-to-open-floating-view.
@@ -1835,9 +1841,9 @@ function attachCellInteractions(cell) {
     }
     const img = cell.querySelector('img');
 
-    // Ctrl/Cmd + drag reorders tiles (swap positions) instead of panning the
+    // Ctrl/Cmd/Shift + drag reorders tiles (swap positions) instead of panning the
     // image within its cell.
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
       if (!img || !img.getAttribute('data-src') || cell.classList.contains('empty-slot')) return;
       reorder = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, active: false };
       try { cell.setPointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -1852,7 +1858,9 @@ function attachCellInteractions(cell) {
       startX: e.clientX,
       startY: e.clientY,
       dragging: false,
-      baseline: imageManualZoom.get(img) || restingPan(img, cell),
+      // A fitted image has nothing to pan, so dragging one fills the cell with it first.
+      baseline: imageManualZoom.get(img)
+        || (isZoomFillCover(appSettings.zoomFillAmount) ? restingPan(img, cell) : { scale: 1, tx: 0, ty: 0 }),
     };
     try { cell.setPointerCapture(e.pointerId); } catch { /* ignore */ }
   });
@@ -1862,7 +1870,7 @@ function attachCellInteractions(cell) {
       const rdx = e.clientX - reorder.startX;
       const rdy = e.clientY - reorder.startY;
       if (!reorder.active) {
-        if (Math.hypot(rdx, rdy) < MANUAL_DRAG_THRESHOLD_PX) return;
+        if (Math.hypot(rdx, rdy) < REORDER_DRAG_THRESHOLD_PX) return;
         reorder.active = true;
         cell.classList.add('reorder-source');
         createReorderGhost(cell);
@@ -1874,11 +1882,19 @@ function attachCellInteractions(cell) {
       return;
     }
     if (!drag || e.pointerId !== drag.pointerId) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
+    let dx = e.clientX - drag.startX;
+    let dy = e.clientY - drag.startY;
     if (!drag.dragging) {
-      if (Math.hypot(dx, dy) < MANUAL_DRAG_THRESHOLD_PX) return;
+      const distance = Math.hypot(dx, dy);
+      if (distance < MANUAL_PAN_DEADZONE_PX) return;
       drag.dragging = true;
+      // Pan from the edge of the deadzone, so the image does not jump by its width.
+      const slipX = dx * MANUAL_PAN_DEADZONE_PX / distance;
+      const slipY = dy * MANUAL_PAN_DEADZONE_PX / distance;
+      drag.startX += slipX;
+      drag.startY += slipY;
+      dx -= slipX;
+      dy -= slipY;
       lastManualZoomCell = cell;
       cell.classList.add('panning');
     }
@@ -1887,12 +1903,11 @@ function attachCellInteractions(cell) {
     const rect = cell.getBoundingClientRect();
     const totalScale = zoomFillScale(appSettings.zoomFillAmount) * drag.baseline.scale;
     const { maxTx, maxTy } = manualZoomOverflow(drag.img, rect, totalScale);
-    setImageManualZoom(drag.img, {
-      scale: drag.baseline.scale,
-      tx: clamp(drag.baseline.tx + dx, -maxTx, maxTx),
-      ty: clamp(drag.baseline.ty + dy, -maxTy, maxTy),
-    });
+    const [wantX, wantY] = [drag.baseline.tx + dx, drag.baseline.ty + dy];
+    const [tx, ty] = [clamp(wantX, -maxTx, maxTx), clamp(wantY, -maxTy, maxTy)];
+    setImageManualZoom(drag.img, { scale: drag.baseline.scale, tx, ty });
     applyZoomFillToCell(cell);
+    boardMotion.edge(cell, wantX - tx, wantY - ty);
   });
 
   function endDrag(e) {
@@ -1909,8 +1924,10 @@ function attachCellInteractions(cell) {
     const wasDragging = drag.dragging;
     try { cell.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
     cell.classList.remove('panning');
+    boardMotion.edgeOff();
     drag = null;
-    if (!wasDragging) openFloatingImage(cell);
+    if (wasDragging) dropIdleManualZoom(cell);
+    else openFloatingImage(cell);
   }
   cell.addEventListener('pointerup', endDrag);
   cell.addEventListener('pointercancel', e => {
@@ -1919,6 +1936,7 @@ function attachCellInteractions(cell) {
       reorder = null;
     }
     cell.classList.remove('panning');
+    boardMotion.edgeOff();
     drag = null;
   });
 
@@ -1926,8 +1944,10 @@ function attachCellInteractions(cell) {
     const img = cell.querySelector('img');
     if (!img || !img.naturalWidth) return;
     e.preventDefault();
-    const current = imageManualZoom.get(img) || restingPan(img, cell);
-    const nextScale = clamp(current.scale * Math.exp(-e.deltaY * MANUAL_WHEEL_ZOOM_FACTOR), 1, MANUAL_ZOOM_MAX);
+    const rest = restingPan(img, cell);
+    const current = imageManualZoom.get(img) || rest;
+    const nextScale = clamp(current.scale * Math.exp(-e.deltaY * MANUAL_WHEEL_ZOOM_FACTOR),
+      Math.min(1, rest.scale), MANUAL_ZOOM_MAX);
     const rect = cell.getBoundingClientRect();
     const scaleRatio = nextScale / current.scale;
     const pointerX = e.clientX - rect.left - rect.width / 2;
@@ -1941,6 +1961,7 @@ function attachCellInteractions(cell) {
     });
     lastManualZoomCell = cell;
     applyZoomFillToCell(cell);
+    dropIdleManualZoom(cell);
     deferSlideshowTick();
   }, { passive: false });
 
@@ -1957,6 +1978,7 @@ function openFloatingImage(cell) {
   const path = img.getAttribute('data-src');
   if (!path) return;
   const rect = cell.getBoundingClientRect();
+  boardMotion.lift(cell);
   // Auto-crop is for the grid only: an opened image is always whole, and its window has that shape.
   window.viewerAPI
     .openImageWindow(path, rect, img.naturalWidth, img.naturalHeight, isVeiled(path) && !document.body.classList.contains('reveal-held'))
@@ -2891,9 +2913,6 @@ async function toggleMultiFolder(folder) {
 // clearing every list does not un-favorite it, and with no lists defined the context menu shows
 // exactly one item. That is the feature for anyone who never defines a list.
 
-// The image queued by "New list from this image…" — the list is named in the panel (a text field
-// inside a role=menu is a keyboard trap), and this is what gets filed into it once it exists.
-let favoritesPendingImage = null;
 // Inline editing state for the panel rows. Both are view-only; nothing persists until commit.
 let favoritesRenaming = null;
 let favoritesDeleteArmed = null;
@@ -3037,9 +3056,7 @@ async function setFavoriteListMembership(path, list, member) {
   announce(`${baseName(path)} ${member ? 'added to' : 'removed from'} ${list}`);
 }
 
-// `addPath` files that image into the list as it is created — the moment you want a new list is
-// the moment you are looking at the image that needs one.
-async function createFavoriteList(name, { addPath = null } = {}) {
+async function createFavoriteList(name) {
   const wanted = String(name || '').trim();
   if (!wanted) {
     showToast('Give the list a name');
@@ -3049,13 +3066,7 @@ async function createFavoriteList(name, { addPath = null } = {}) {
     () => window.viewerAPI.createFavoriteList(wanted),
     { failure: 'Could not create the list' },
   )) return false;
-  if (addPath) {
-    await applyFavoriteChange(
-      () => window.viewerAPI.setFavoriteList(addPath, wanted, true),
-      { path: addPath },
-    );
-  }
-  showToast(addPath ? `Added to ${wanted}` : `Created ${wanted}`);
+  showToast(`Created ${wanted}`);
   announce(`Favorites list ${wanted} created`);
   return true;
 }
@@ -3198,28 +3209,8 @@ function toggleFavoritesMode() {
   switchBrowseMode('favorites');
 }
 
-// Open the panel on the Favorites tab with the name field focused, holding `path` so the list is
-// populated the instant it exists.
-function beginFavoriteListFromImage(path) {
-  favoritesPendingImage = path;
-  if (state.uiHidden) setUiHidden(false);
-  state.viewedBrowseMode = 'favorites';
-  renderFolderPanelSections();
-  // Deferred a frame ON PURPOSE. The click that got here is still bubbling, and the context menu —
-  // unlike the folder panel — does not stop its own clicks, so the document-level handler that
-  // dismisses every popover would close this panel the instant it opened.
-  requestAnimationFrame(() => {
-    setFolderPanelOpen(true);
-    favoritesNewName.value = '';
-    favoritesNewName.focus();
-  });
-  showToast('Name the list, then press Enter');
-}
-
 async function submitNewFavoriteList() {
-  const pending = favoritesPendingImage;
-  if (!await createFavoriteList(favoritesNewName.value, { addPath: pending })) return;
-  favoritesPendingImage = null;
+  if (!await createFavoriteList(favoritesNewName.value)) return;
   favoritesNewName.value = '';
 }
 
@@ -4614,7 +4605,7 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   const favoriteBtn = document.createElement('button');
   favoriteBtn.type = 'button';
   favoriteBtn.setAttribute('role', 'menuitem');
-  favoriteBtn.className = 'context-menu-favorite';
+  favoriteBtn.className = 'menu-action action-favorite';
   favoriteBtn.classList.toggle('current', favorited);
   favoriteBtn.setAttribute('aria-label', favorited
     ? `Remove ${baseName(path)} from favorites`
@@ -4635,6 +4626,7 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   const lowQualityBtn = document.createElement('button');
   lowQualityBtn.type = 'button';
   lowQualityBtn.setAttribute('role', 'menuitem');
+  lowQualityBtn.className = 'menu-action action-low-quality';
   lowQualityBtn.classList.toggle('current', lowQuality);
   lowQualityBtn.disabled = pinned;
   if (pinned) lowQualityBtn.setAttribute('aria-label', 'Mark as low quality — unlock first');
@@ -4693,22 +4685,6 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
     }
   }
 
-  // Wanting a new list happens while looking at the image that needs one, so the menu offers it
-  // instead of sending you to the panel to come back later. The NAME is typed in the panel — a
-  // text field inside a role=menu is a keyboard trap — and this image is filed in on creation.
-  const newListBtn = document.createElement('button');
-  newListBtn.type = 'button';
-  newListBtn.setAttribute('role', 'menuitem');
-  newListBtn.setAttribute('aria-label', `Create a favorites list and add ${baseName(path)} to it`);
-  const newListLabel = document.createElement('span');
-  newListLabel.textContent = 'New list from this image\u2026';
-  newListBtn.append(newListLabel);
-  newListBtn.addEventListener('click', () => {
-    closeGridContextMenu();
-    beginFavoriteListFromImage(path);
-  });
-  gridContextMenu.append(newListBtn);
-
   const favoriteSeparator = document.createElement('div');
   favoriteSeparator.className = 'context-menu-separator';
   favoriteSeparator.setAttribute('role', 'separator');
@@ -4760,6 +4736,7 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   const lockBtn = document.createElement('button');
   lockBtn.type = 'button';
   lockBtn.setAttribute('role', 'menuitem');
+  lockBtn.className = 'menu-action action-lock';
   lockBtn.classList.toggle('current', locked);
   const lockLabel = document.createElement('span');
   lockLabel.textContent = locked ? 'Unlock image' : 'Lock image';
@@ -4775,6 +4752,7 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
   const hideBtn = document.createElement('button');
   hideBtn.type = 'button';
   hideBtn.setAttribute('role', 'menuitem');
+  hideBtn.className = 'menu-action action-hide';
   hideBtn.disabled = locked;
   if (locked) hideBtn.setAttribute('aria-label', 'Hide — unlock first');
   const hideLabel = document.createElement('span');
@@ -4795,6 +4773,7 @@ function openImageContextMenu(path, x, y, { focusMenu = false, returnFocus = nul
     const geoBtn = document.createElement('button');
     geoBtn.type = 'button';
     geoBtn.setAttribute('role', 'menuitem');
+    geoBtn.className = 'menu-action action-geo';
     geoBtn.disabled = excluded;
     const geoLabel = document.createElement('span');
     geoLabel.textContent = excluded ? 'Removed from geo sets' : 'Remove from geo sets';
@@ -5076,7 +5055,17 @@ function removeDisplayedImage(path) {
   if (slotIndex === -1) return removal;
   const shown = new Set(state.displayedSlots.filter(Boolean));
   state.displayedSlots[slotIndex] = pickReplacementImage(shown, slotIndex);
+  const cell = cellShowing(path);
+  const leaving = cell && cell.querySelector('img');
+  const arrive = boardMotion.leave(cell);
+  if (arrive) {
+    // The image went with the animation, so renderGrid cannot tidy up after it.
+    deleteImageManualZoom(leaving);
+    cell.classList.remove('manual-zoom');
+    if (lastManualZoomCell === cell) lastManualZoomCell = null;
+  }
   renderGrid(state.displayedSlots);
+  arrive?.();
   syncHistoryHead();
   rescheduleSlideshowTick();
   return removal;
@@ -5134,14 +5123,23 @@ function undoLastAction() {
 }
 
 async function runNextUndo() {
-  const entry = undoStack.pop();
-  if (!entry) {
+  // A swap belongs to its board. While another one is up it waits, and what came before it is undone.
+  const at = undoStack.findLastIndex(entry => entry.type !== 'swap' || canUndoSwap(entry));
+  if (at === -1) {
     showToast('Nothing to undo');
+    return;
+  }
+  const [entry] = undoStack.splice(at, 1);
+
+  if (entry.type === 'swap') {
+    swapSlots(entry.from, entry.to);
+    showToast('Swapped back');
     return;
   }
 
   if (entry.type === 'hide') {
     restoreRemovedImage(entry.removal);
+    frameFlash.flash(cellShowing(entry.path), 'undo');
     showToast(`Unhid ${baseName(entry.path)}`);
     return;
   }
@@ -5152,6 +5150,7 @@ async function runNextUndo() {
       if (entry.field === 'mark') applyMark(entry.path, entry.previous);
       else applyLabelByHand(entry.path, entry.field, entry.previous, entry.before.decidedBy === 'hand');
       if (entry.removal) restoreRemovedImage(entry.removal);
+      frameFlash.flash(cellShowing(entry.path), 'undo');
       showToast('Label put back');
     } catch (error) {
       console.error('Failed to undo the label:', error);
@@ -5165,6 +5164,7 @@ async function runNextUndo() {
     await window.viewerAPI.setImageCategory(entry.root, entry.path, entry.previousCategory);
     applyLocalCategoryChange(entry.path, entry.previousCategory);
     if (entry.removal) restoreRemovedImage(entry.removal);
+    frameFlash.flash(cellShowing(entry.path), 'undo');
     showToast(`Moved back to ${entry.previousCategory}`);
   } catch (error) {
     console.error('Failed to undo categorize:', error);
@@ -5665,7 +5665,7 @@ function applyCurtainToCell(cell, side, coveragePercent) {
 // whole image painted, and we scale up by coverScale/containScale to reproduce
 // the cover sizing while leaving every edge reachable by panning.
 function isManualZoomActive(manual) {
-  return !!manual && (manual.resetting || manual.scale !== 1 || manual.tx !== 0 || manual.ty !== 0);
+  return !!manual && (manual.scale !== 1 || manual.tx !== 0 || manual.ty !== 0);
 }
 
 function manualZoomOverflow(img, rect, totalScale) {
@@ -5687,9 +5687,10 @@ function manualZoomOverflow(img, rect, totalScale) {
 function clampManualZoomToCell(cell) {
   const img = cell && cell.querySelector('img');
   const manual = img && imageManualZoom.get(img);
-  if (!manual || manual.resetting || !img.naturalWidth || !img.naturalHeight) return;
+  if (!manual || !img.naturalWidth || !img.naturalHeight) return;
   const rect = cell.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
+  manual.scale = Math.max(manual.scale, Math.min(1, restingPan(img, cell).scale));
   const totalScale = zoomFillScale(appSettings.zoomFillAmount) * manual.scale;
   const { maxTx, maxTy } = manualZoomOverflow(img, rect, totalScale);
   manual.tx = clamp(manual.tx, -maxTx, maxTx);
@@ -5701,27 +5702,20 @@ function applyManualOverride(cell) {
   if (!img) return false;
   const manual = imageManualZoom.get(img);
   const active = isManualZoomActive(manual);
-  const wasManual = cell.classList.contains('manual-zoom');
   cell.classList.toggle('manual-zoom', active);
-  if (!active) {
-    if (wasManual) {
-      img.style.objectFit = '';
-      img.style.transform = '';
-    }
-    return false;
-  }
+  // applyZoomFillToCell has just written the ordinary look; an inactive override leaves it.
+  if (!active) return false;
+  // The cell, the cut or the zoom level may have changed since the image was put there.
+  clampManualZoomToCell(cell);
   const totalScale = zoomFillScale(appSettings.zoomFillAmount) * manual.scale;
   const rect = cell.getBoundingClientRect();
   const { w, h } = shownSize(img);
   const containScale = Math.min(rect.width / w, rect.height / h);
   const coverScale = Math.max(rect.width / w, rect.height / h);
-  const resetToContainFit = manual.resetting && !isZoomFillCover(appSettings.zoomFillAmount);
   // contain paints the whole image at containScale; scaling by coverScale/
   // containScale brings it to the cover size manualZoomOverflow assumes, so the
   // pan clamp matches what's actually on screen and no edge is unreachable.
-  const renderScale = resetToContainFit
-    ? totalScale
-    : containScale > 0
+  const renderScale = containScale > 0
     ? (coverScale / containScale) * totalScale
     : totalScale;
   img.style.objectFit = 'contain';
@@ -5731,27 +5725,108 @@ function applyManualOverride(cell) {
   return true;
 }
 
+// How an image sits in its cell, as the transform of an object-fit:contain image. A manual zoom
+// and a portrait fill are written that way already; the ordinary look is worked out.
+function containView(img, cell) {
+  if (img.style.objectFit === 'contain') return img.style.transform;
+  const [x, y] = img.style.objectPosition.split(' ').map(parseFloat);
+  return viewOf(lookAt(img, cell, x, y));
+}
+
+// The ordinary look at this object-position in percent, as a transform of a contain image.
+function lookAt(img, cell, x, y) {
+  const rect = cell.getBoundingClientRect();
+  const { w, h } = shownSize(img);
+  const contain = Math.min(rect.width / w, rect.height / h);
+  const fill = appSettings.zoomFillAmount;
+  const drawn = (isZoomFillCover(fill) ? Math.max(rect.width / w, rect.height / h) : contain) * zoomFillScale(fill);
+  return {
+    scale: drawn / contain,
+    tx: (w * drawn - rect.width) * (0.5 - x / 100),
+    ty: (h * drawn - rect.height) * (0.5 - y / 100),
+  };
+}
+
+const viewOf = ({ scale, tx, ty }) => `translate(${tx}px, ${ty}px) scale(${scale})`;
+
+// How this image looks with no manual zoom, whatever it looks like now.
+function restingLook(img, cell) {
+  const { coverMode, position } = zoomFillGlobals();
+  const portrait = portraitFillTransformForImage(img, cell, coverMode, position);
+  if (portrait) return portrait;
+  const cut = imageCuts.get(img);
+  const at = cut ? cutPosition(cut, position) : zoomPositionForImage(img, position, coverMode);
+  return lookAt(img, cell, at.x, at.y);
+}
+
+function sameView(a, b) {
+  const [from, to] = [a, b].map(view => (view.match(/-?[\d.]+(?:e-?\d+)?/g) || []).map(Number));
+  return from.length === to.length && from.every((value, i) => Math.abs(value - to[i]) < (i < 2 ? 0.5 : 0.002));
+}
+
+// Run `change`, which recenters images, and glide them there. Answers on the tiles: a flash on
+// those that moved, or quiet corner marks on all of `cells` when everything was centered already.
+// `changes`: something else about them does change (a fitted board's curtain), so it was not.
+function recenterCells(cells, change, { changes = false } = {}) {
+  const before = cells
+    .map(cell => ({ cell, img: cell.querySelector('img') }))
+    .filter(({ img }) => img && img.naturalWidth)
+    .map(tile => ({ ...tile, from: containView(tile.img, tile.cell) }));
+  change();
+  const moved = before.filter(({ img, cell, from }) => !sameView(from, containView(img, cell)));
+  for (const { img, cell, from } of moved) {
+    if (motion.isOn('glide')) {
+      const still = { objectFit: 'contain', objectPosition: '50% 50%', transformOrigin: '50% 50%' };
+      imageGlides.get(img)?.cancel();
+      imageGlides.set(img, img.animate(
+        [{ ...still, transform: from }, { ...still, transform: containView(img, cell) }],
+        { duration: 300, easing: 'ease-out' }));
+    }
+    frameFlash.flash(cell);
+  }
+  if (!moved.length) before.forEach(({ cell }) => (changes ? frameFlash.flash(cell) : frameFlash.centered(cell)));
+}
+
+function occupiedCells() {
+  return [...imageGrid.querySelectorAll('.grid-cell:not(.empty-slot)')];
+}
+
+function cellShowing(path) {
+  return occupiedCells().find(cell => cell.querySelector('img')?.getAttribute('data-src') === path) || null;
+}
+
 function recenterManualZoom(cell) {
   const img = cell && cell.querySelector('img');
-  if (!img || !imageManualZoom.has(img)) return;
-  clearImageManualZoom(img, true);
+  if (!img) return;
+  recenterCells([cell], () => {
+    clearImageManualZoom(img);
+    applyZoomFillToCell(cell);
+  });
+}
+
+// Whether recentering would change how this tile looks. Having a manual zoom is not enough:
+// scrolling out at the smallest size, or dragging there and back, leaves one that changes nothing.
+function cellIsOffCenter(cell) {
+  const img = cell && cell.querySelector('img');
+  // An inactive one draws the ordinary look.
+  if (!img || !img.naturalWidth || !isManualZoomActive(imageManualZoom.get(img))) return false;
+  return !sameView(containView(img, cell), viewOf(restingLook(img, cell)));
+}
+
+// A manual zoom that ended where the image rests anyway is none.
+function dropIdleManualZoom(cell) {
+  const img = cell.querySelector('img');
+  if (!img || !img.naturalWidth || !imageManualZoom.has(img) || cellIsOffCenter(cell)) return;
+  clearImageManualZoom(img);
   applyZoomFillToCell(cell);
 }
 
-function cellHasManualZoom(cell) {
-  const img = cell && cell.querySelector('img');
-  return !!img && imageManualZoom.has(img);
-}
-
 function recenterAllManualZoom() {
-  let changed = false;
-  imageGrid.querySelectorAll('.grid-cell img').forEach(img => {
-    if (imageManualZoom.has(img)) {
-      clearImageManualZoom(img, true);
-      changed = true;
-    }
+  recenterCells(occupiedCells(), () => {
+    if (!manualZoomActiveCount) return;
+    imageGrid.querySelectorAll('.grid-cell img').forEach(clearImageManualZoom);
+    applyZoomFillToImages();
   });
-  if (changed) applyZoomFillToImages();
 }
 
 // Grid-wide zoom-fill inputs that don't depend on any single cell — computed
@@ -5778,7 +5853,7 @@ const imageCrops = new Map();     // path -> crop, or null for an image with no 
 const wantedCrops = new Set();    // paths this window has asked about
 const imageExtras = new Map();    // path -> { picture, face, faceSure }: where the main picture and the biggest face are
 const readyImages = new Set();    // paths known to show without UI, in every source
-const imageCuts = new WeakMap();  // img -> { key, w, h, x, y, resting }
+const imageCuts = new WeakMap();  // img -> { key, w, h, x, y }
 let cropLookup = null;
 
 function imageCrop(img) {
@@ -5821,7 +5896,7 @@ function updateImageCut(img, cell, coverMode) {
   const known = imageCuts.get(img);
   if (known && known.key === key) return known;
   const { rect, x, y } = AutoCrop.solve(crop, aspect, keep);
-  const cut = { key, w: rect[2] - rect[0], h: rect[3] - rect[1], x, y, resting: null };
+  const cut = { key, w: rect[2] - rect[0], h: rect[3] - rect[1], x, y };
   imageCuts.set(img, cut);
   img.style.objectViewBox = AutoCrop.viewBox(rect, crop.w, crop.h);
   return cut;
@@ -5835,18 +5910,16 @@ function cutPosition(cut, position) {
   };
 }
 
-// Where a drag or a wheel zoom starts from. A cut can rest off-centre, and starting from the
-// centre would make the image jump under the cursor.
+// Where a drag or a wheel zoom starts from: the look on screen, or the image would jump under the
+// cursor. In the terms of a manual zoom, whose scale 1 is a filled cell, so an image that is fitted
+// starts below 1. That is also as far as it can be zoomed out.
 function restingPan(img, cell) {
-  const cut = imageCuts.get(img);
-  if (!cut || !cut.resting) return { scale: 1, tx: 0, ty: 0 };
-  const { maxTx, maxTy } = manualZoomOverflow(
-    img, cell.getBoundingClientRect(), zoomFillScale(appSettings.zoomFillAmount));
-  return {
-    scale: 1,
-    tx: maxTx * (1 - cut.resting.x / 50),
-    ty: maxTy * (1 - cut.resting.y / 50),
-  };
+  const look = restingLook(img, cell);
+  const rect = cell.getBoundingClientRect();
+  const { w, h } = shownSize(img);
+  const [across, down] = [rect.width / w, rect.height / h];
+  const filled = (Math.max(across, down) / Math.min(across, down)) * zoomFillScale(appSettings.zoomFillAmount);
+  return { scale: look.scale / filled, tx: look.tx, ty: look.ty };
 }
 
 // Whole images with their UI on are not what "ready" is about, so this needs the crop to be on.
@@ -6005,7 +6078,6 @@ function applyZoomFillToCell(cell, globals = zoomFillGlobals()) {
     const imgPosition = cut ? cutPosition(cut, position) : zoomPositionForImage(img, position, coverMode);
     const imgPositionValue = `${imgPosition.x}% ${imgPosition.y}%`;
     const portraitFill = portraitFillTransformForImage(img, cell, coverMode, position);
-    if (cut) cut.resting = coverMode && portraitFill === null ? imgPosition : null;
     if (portraitFill !== null) {
       img.style.objectFit = 'contain';
       img.style.objectPosition = '50% 50%';
@@ -6463,7 +6535,6 @@ favoritesNewName.addEventListener('keydown', e => {
   } else if (e.key === 'Escape') {
     e.preventDefault();
     favoritesNewName.value = '';
-    favoritesPendingImage = null;
     favoritesNewName.blur();
   }
 });
@@ -6484,6 +6555,14 @@ emptyDisplayEl.addEventListener('click', () =>
 motion.menu(document.getElementById('animation-menu'), [
   { id: 'favorite', label: 'Favorite frame', title: 'Favoriting an image draws a frame round its tile, instead of a message' },
   { id: 'wave', label: 'New set wave', title: 'The images of a new set come in as one quick wave. Not in a slideshow' },
+  { id: 'recenter', label: 'Recenter flash', title: 'The border of an image flashes when it is recentered, and small corner marks show when it was centered already' },
+  { id: 'glide', label: 'Recenter glide', title: 'A recentered image glides back instead of jumping' },
+  { id: 'swap', label: 'Swap slide', title: 'Two swapped images slide into each other\'s places' },
+  { id: 'edge', label: 'Pan edge', title: 'A line lights up on the side where a dragged image can move no further' },
+  { id: 'lock', label: 'Lock frame', title: 'Locking draws the amber frame and unlocking fades it, instead of a message' },
+  { id: 'hide', label: 'Hide fade', title: 'An image that leaves the board shrinks away before the next one fades in' },
+  { id: 'undo', label: 'Undo flash', title: 'The image that an undo brought back flashes' },
+  { id: 'open', label: 'Open lift', title: 'A tile rises out of the board when its image is opened' },
 ], 'settings-btn');
 
 btnModeRandom.addEventListener('click', () => setDisplayMode('random'));
@@ -6531,9 +6610,11 @@ window.addEventListener('blur', stopZoomBiasRepeat);
 const zoomBiasDisplay = document.getElementById('zoom-bias-display');
 zoomBiasDisplay.addEventListener('click', e => {
   e.stopPropagation();
-  appSettings.zoomFillBiasDirection = '';
-  appSettings.zoomFillBiasAmount = 0;
-  syncZoomFillControls();
+  recenterCells(occupiedCells(), () => {
+    appSettings.zoomFillBiasDirection = '';
+    appSettings.zoomFillBiasAmount = 0;
+    syncZoomFillControls();
+  }, { changes: appSettings.zoomFillBiasAmount > 0 });
   persistSettings();
 });
 // It's a role="button" (reset), so activate it with Enter/Space too.
@@ -6839,13 +6920,6 @@ function scheduleZoomFillReflow() {
   zoomFillReflowFrame = requestAnimationFrame(() => {
     zoomFillReflowFrame = null;
     if (!imageGrid.childElementCount) return;
-    // Re-clamp any manual pan first: the reachable range shrank or grew with
-    // the cell, and a pan left past the new limit shows dead space.
-    if (manualZoomActiveCount > 0) {
-      for (const cell of imageGrid.querySelectorAll('.grid-cell.manual-zoom')) {
-        clampManualZoomToCell(cell);
-      }
-    }
     applyZoomFillToImages();
   });
 }
@@ -6931,12 +7005,14 @@ document.addEventListener('keydown', e => {
     return;
   }
 
-  // C — recenter the hovered image, or the most recently panned/zoomed image
+  // C — recenter the hovered image, or the most recently panned/zoomed image. When neither is
+  // off-center, the hovered one says so.
   if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) {
-    const targetCell = cellHasManualZoom(hoveredCell) ? hoveredCell : lastManualZoomCell;
+    const targetCell = [hoveredCell, lastManualZoomCell].find(cellIsOffCenter) || hoveredCell || lastManualZoomCell;
     if (targetCell) {
       e.preventDefault();
-      recenterManualZoom(targetCell);
+      // Held down, it would answer its own flash with "centered already".
+      if (!e.repeat) recenterManualZoom(targetCell);
     }
     return;
   }
@@ -6944,7 +7020,7 @@ document.addEventListener('keydown', e => {
   // H — recenter the manual pan/zoom of every displayed image
   if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
-    recenterAllManualZoom();
+    if (!e.repeat) recenterAllManualZoom();
     return;
   }
 

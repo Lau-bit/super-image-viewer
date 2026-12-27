@@ -1804,7 +1804,7 @@ body.ui-hidden #world-panel {
 }
 
 .context-menu.compact .context-menu-title {
-  padding: 3px 10px 2px;
+  padding: 7px 10px 2px;
 }
 
 .context-menu.compact .context-menu-file-name {
@@ -1846,19 +1846,13 @@ body.ui-hidden #world-panel {
   white-space: nowrap;
 }
 
-/* The lead item. Its star carries the same amber the tile badge does, so "is this favorited"
-   reads the same in the menu as on the grid. */
-.context-menu-favorite.current span:first-child {
-  color: var(--favorite);
-}
-
+/* Headings are read first: larger and brighter than the rows under them. */
 .context-menu-title {
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-  padding: 5px 10px 4px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--s-text, #f2f2f2);
+  padding: 9px 10px 4px;
 }
 
 .context-menu-file-info {
@@ -1902,6 +1896,32 @@ body.ui-hidden #world-panel {
 
 .context-menu button.current {
   color: var(--accent);
+}
+
+/* Every action that marks or moves the image has a colour of its own, so it is found without reading.
+   Favorite and low quality, the two used most and opposite in meaning, are filled as well.
+   The floating viewer's menu (image-view.css) uses the same two colours. */
+.context-menu button.menu-action {
+  color: var(--action);
+  font-weight: 600;
+}
+
+.context-menu button.menu-action:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--action) 30%, transparent);
+  color: var(--action);
+}
+
+.context-menu .action-favorite    { --action: var(--favorite); }
+.context-menu .action-low-quality { --action: #ff8078; }
+.context-menu .action-lock        { --action: #ff9d4d; }
+.context-menu .action-hide        { --action: #6cc8ff; }
+.context-menu .action-geo         { --action: #6fd39b; }
+
+.context-menu .action-favorite,
+.context-menu .action-low-quality {
+  margin-bottom: 3px;
+  background: color-mix(in srgb, var(--action) 14%, transparent);
+  box-shadow: inset 3px 0 0 var(--action);
 }
 
 .context-menu-empty {
