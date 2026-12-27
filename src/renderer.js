@@ -193,6 +193,8 @@ const state = {
   // Agent-safe mode: when on, the levels in AGENT_BLOCKED_LEVELS can never
   // enter the shown set (see window.SIV). Off for normal human use.
   agentSafe:    false,
+  // Agent-safe mode also leaves out banking, passwords and identity papers, unless the user asked the agent for them.
+  agentPrivate: false,
 
   // What is shown, blurred or hidden (media-filter.js). Starts from the saved startup view in every
   // window; a change lasts until the window closes unless it is saved as the startup view.
@@ -213,7 +215,9 @@ const state = {
 //
 // Levels, not categories: a K-pop image rated Nudity is as blocked as any other.
 const AGENT_BLOCKED_LEVELS = new Set(['explicit', 'nudity', 'unsure']);
-const isAgentBlocked = image => AGENT_BLOCKED_LEVELS.has(mediaFilter.levelOf(image));
+const isAgentBlocked = image => AGENT_BLOCKED_LEVELS.has(mediaFilter.levelOf(image)) || (isPrivate(image) && !state.agentPrivate);
+// The categorizer's label for what could be used against the user; "none" = cleared by hand.
+const isPrivate = image => !!image.private && image.private !== 'none';
 // The type of an image nobody has sorted. Also media_labels.rs.
 const NO_TYPE = 'Not sorted yet';
 
@@ -4417,8 +4421,10 @@ function changeViewByHand(changes) {
 // Turn agent-safe mode on/off. On => blocked categories are stripped from the
 // filter, hidden from display, and disabled in the panel; the board is rebuilt
 // so anything currently shown from a blocked category is dropped immediately.
-function setAgentSafe(on) {
+// `private: true` lets banking, passwords and identity papers in: for when the user asks about such things.
+function setAgentSafe(on, { private: withPrivate = false } = {}) {
   state.agentSafe = !!on;
+  state.agentPrivate = !!on && !!withPrivate;
   document.body.classList.toggle('agent-safe', state.agentSafe);
   applyView();
   announce(state.agentSafe ? 'Agent-safe mode on' : 'Agent-safe mode off');
@@ -7144,13 +7150,22 @@ function withoutBlockedLevels(view) {
   return { ...view, levels };
 }
 
+// The name without what the cut-out text may hold. The file name stays: it is how an agent finds the picture.
+function agentName(cell, path) {
+  const ocr = ocrTextCache.get(path);
+  const name = accessibleImageName(cell, path);
+  return ocr ? name.replace(`“${ocr}”`, () => `“${screenRedact.cutOut(ocr)}”`) : name;
+}
+
 window.SIV = {
-  version: '1.13',
+  version: '1.14',
 
   // --- introspection ---
   // Levels, whatever the image is filed under.
   blockedLevels: () => [...AGENT_BLOCKED_LEVELS],
   isAgentSafe: () => state.agentSafe,
+  // Whether agent-safe mode lets private images in: setAgentSafe(true, { private: true }).
+  showsPrivate: () => !state.agentSafe || state.agentPrivate,
   getState() {
     // `showing` must mean what is on the grid, which after an arrow-back is an older set than the
     // one the pool holds.
@@ -7247,7 +7262,10 @@ window.SIV = {
   // Currently displayed tiles, each with the same description a screen reader
   // hears plus a viewport rect (so an agent can crop a screenshot to one tile).
   // Awaits OCR so `ocr`/`name` are populated.
-  async getShown() {
+  //
+  // Of a private image (banking, passwords, identity papers) only that it is one, unless the user asked about it:
+  // getShown({ private: true }). Keys, passwords and login codes are taken out of the text either way.
+  async getShown({ private: withPrivate = state.agentPrivate } = {}) {
     await pendingBoard;
     await enrichAccessibleOcr();
     const cells = [...imageGrid.querySelectorAll('.grid-cell')];
@@ -7257,6 +7275,7 @@ window.SIV = {
       const path = img && img.getAttribute('data-src');
       if (!path || cell.classList.contains('empty-slot')) return null;
       const r = cell.getBoundingClientRect();
+      const held = isPrivate(labelsFor(path)) && !withPrivate;
       return {
         index: i,
         of: total,
@@ -7274,8 +7293,9 @@ window.SIV = {
         blurred: isVeiled(path),
         level: mediaFilter.levelOf(labelsFor(path)),
         people: labelsFor(path).people || null,
-        ocr: isVeiled(path) ? '' : ocrTextCache.get(path) || '',
-        name: accessibleImageName(cell, path),
+        private: isPrivate(labelsFor(path)) ? labelsFor(path).private : null,
+        ocr: isVeiled(path) || held ? '' : screenRedact.cutOut(ocrTextCache.get(path) || ''),
+        name: held ? `Image ${i + 1} of ${total} — private: ${labelsFor(path).private}` : agentName(cell, path),
         rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
       };
     }).filter(Boolean);
