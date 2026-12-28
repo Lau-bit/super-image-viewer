@@ -88,22 +88,15 @@ const boardMotion = (() => {
     come(b, boxB, boxA);
   }
 
-  // A clicked tile rises out of the board, over its neighbours, and settles back while its
-  // window opens. It grows away from the board's edges, which would cut it off.
-  function lift(cell) {
+  // A clicked tile rises out of the board, over its neighbours, while its window opens. It grows
+  // away from the board's edges, which would cut it off. How it comes back is in open-lift.js.
+  function lift(cell, opened) {
     if (!motion.isOn('open')) return;
     const grid = cell.parentNode.getBoundingClientRect();
     const box = cell.getBoundingClientRect();
     const along = (at, room) => (room > 1 ? Math.min(100, Math.max(0, (at / room) * 100)) : 50);
     const transformOrigin = `${along(box.left - grid.left, grid.width - box.width)}% ${along(box.top - grid.top, grid.height - box.height)}%`;
-    const down = { scale: '1', boxShadow: '0 0 0 rgba(0, 0, 0, 0)', filter: 'brightness(1)', zIndex: 5, transformOrigin };
-    const up = { scale: '1.06', boxShadow: '0 14px 32px rgba(0, 0, 0, 0.75)', filter: 'brightness(1.08)', zIndex: 5, transformOrigin };
-    cell.animate([
-      { ...down, easing: motion.LEAD },
-      { ...up, offset: 0.35 },
-      { ...up, offset: 0.6, easing: 'ease-in-out' },
-      down,
-    ], { duration: 460 });
+    openLift.play(cell, transformOrigin, opened);
   }
 
   // The image of `cell` shrinks away over the grid. Returns what brings in the next one,

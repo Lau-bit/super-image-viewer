@@ -2006,14 +2006,14 @@ function openFloatingImage(cell) {
   const path = img.getAttribute('data-src');
   if (!path) return;
   const rect = cell.getBoundingClientRect();
-  boardMotion.lift(cell);
   // Auto-crop is for the grid only: an opened image is always whole, and its window has that shape.
-  window.viewerAPI
+  const opened = window.viewerAPI
     .openImageWindow(path, rect, img.naturalWidth, img.naturalHeight, isVeiled(path) && !document.body.classList.contains('reveal-held'))
     .catch(error => {
       console.error('Failed to open image window:', error);
       showToast('Failed to open image');
     });
+  boardMotion.lift(cell, opened);
 }
 
 // ==============================
