@@ -129,24 +129,31 @@ const boardMotion = (() => {
       { duration: LEAVE_MS, delay: LEAVE_MS * 0.8, easing: 'ease-out', fill: 'backwards' });
   }
 
-  // How far a drag wants to go past the end of the image, in px. The line grows with it, on
-  // the side whose end has been reached; a little drift across the drag shows nothing.
+  // How far a drag wants to go past the end of the image, in px. A short grey mark, the look of the
+  // ones for "centered already", comes in with it on the side whose end has been reached; a little
+  // drift across the drag shows nothing.
+  const EDGE_MARK_LENGTH = 40;
   let edgeLine = null;
   function edge(cell, overX, overY) {
     if (!motion.isOn('edge')) return;
     if (edgeLine && edgeLine.parentNode !== cell) edgeOff();
-    const width = over => Math.sign(over) * Math.min(4, Math.max(0, (Math.abs(over) - 12) / 6));
-    const [x, y] = [width(overX), width(overY)];
+    const pull = over => Math.min(1, Math.max(0, (Math.abs(over) - 12) / 24));
+    const [x, y] = [pull(overX), pull(overY)];
     if (!x && !y && !edgeLine) return;
     if (!edgeLine) {
       edgeLine = document.createElement('div');
       edgeLine.className = 'edge-line';
       edgeLine.setAttribute('aria-hidden', 'true');
-      Object.assign(edgeLine.style, { position: 'absolute', inset: 0, zIndex: 3, pointerEvents: 'none' });
+      Object.assign(edgeLine.style, { position: 'absolute', inset: 0, zIndex: 3, pointerEvents: 'none', filter: frameFlash.MARK.filter });
       cell.append(edgeLine);
     }
-    edgeLine.style.boxShadow = `inset ${x}px ${y}px 0 0 var(--accent),`
-      + ` inset ${x + Math.sign(x)}px ${y + Math.sign(y)}px 0 0 rgba(0, 0, 0, 0.55)`;
+    const { rgb, opacity, width, from, to } = frameFlash.MARK;
+    const mark = (strength, side, middle, size) => `linear-gradient(rgba(${rgb}, ${strength * opacity}) 0 0)`
+      + ` ${side} ${from + (to - from) * strength}px ${middle} 50% / ${size} no-repeat`;
+    edgeLine.style.background = [
+      mark(x, overX > 0 ? 'left' : 'right', 'top', `${width}px ${EDGE_MARK_LENGTH}px`),
+      mark(y, overY > 0 ? 'top' : 'bottom', 'left', `${EDGE_MARK_LENGTH}px ${width}px`),
+    ].join(', ');
   }
 
   function edgeOff() {

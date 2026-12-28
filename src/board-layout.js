@@ -15,6 +15,10 @@ const BoardLayout = (() => {
   const PORTRAIT_RATIO = 1.1;
   // A wide cell has to show at least this much of the picture's height.
   const WIDE_SHOWS = 0.65;
+  // An image is too small for a big cell when it would be enlarged more than this to fill it, which is where
+  // the blur shows. One with this many pixels never is: in a large window even a full HD one is enlarged.
+  const MOST_ENLARGED = 1.75;
+  const ENOUGH_PIXELS = 500000;
 
   // Fisher-Yates on a copy.
   function shuffled(list) {
@@ -201,10 +205,16 @@ const BoardLayout = (() => {
     return w > h && w / h >= cellAspect * 2 * WIDE_SHOWS;
   }
 
+  // Whether a w x h image is clearly too low in resolution for a cell of that many screen pixels.
+  function isTooSmall(w, h, cellWidth, cellHeight) {
+    return w * h < ENOUGH_PIXELS && Math.max(cellWidth / w, cellHeight / h) > MOST_ENLARGED;
+  }
+
   // Pour a board's images into its cells: `reserved` (index -> path) stays where it is, the images meant
   // for a tall or a wide cell (`shapeOf`) take those, and the rest, empty slots (null) among them, fall
-  // anywhere. A big cell with no such image left takes another before it stays empty.
-  function assign(layout, total, reserved, contents, shapeOf) {
+  // anywhere. A big cell with no such image left takes another before it stays empty. One that is too small
+  // for a big cell (`isSmall`) gets one only when nothing else is left.
+  function assign(layout, total, reserved, contents, shapeOf, isSmall = () => false) {
     const slots = new Array(total).fill(undefined);
     for (const [index, path] of reserved) {
       if (index >= 0 && index < total) slots[index] = path;
@@ -212,21 +222,31 @@ const BoardLayout = (() => {
     const open = shuffled(slots.map((slot, index) => index).filter(index => slots[index] === undefined));
     const waiting = { tall: [], wide: [], '': [] };
     for (const path of shuffled(contents)) if (path) (waiting[shapeOf(path)] || waiting['']).push(path);
+    const takeSharp = list => {
+      const at = list.findIndex(path => !path || !isSmall(path));
+      return at < 0 ? undefined : list.splice(at, 1)[0];
+    };
     for (const [shape, other] of [['tall', 'wide'], ['wide', 'tall']]) {
       for (const index of open) {
         if (shapeAt(layout, index) !== shape) continue;
-        slots[index] = waiting[shape].shift() || waiting[''].shift() || waiting[other].shift() || null;
+        slots[index] = waiting[shape].shift() || takeSharp(waiting['']) || waiting[other].shift() || waiting[''].shift() || null;
       }
     }
-    const plain = open.filter(index => slots[index] === undefined);
-    const rest = [...waiting.tall, ...waiting.wide, ...waiting['']];
-    while (rest.length < plain.length) rest.push(null);
-    shuffled(rest).forEach((path, i) => { if (i < plain.length) slots[plain[i]] = path; });
+    const left = open.filter(index => slots[index] === undefined);
+    const unplaced = [...waiting.tall, ...waiting.wide, ...waiting['']];
+    while (unplaced.length < left.length) unplaced.push(null);
+    const rest = shuffled(unplaced);
+    for (const index of left) {
+      if (shapeAt(layout, index) !== 'large') continue;
+      const path = takeSharp(rest);
+      slots[index] = path === undefined ? rest.shift() : path;
+    }
+    for (const index of left) if (slots[index] === undefined) slots[index] = rest.shift();
     return slots;
   }
 
   return {
     MERGE_SPAN, maxMerges, mergeBlocks, maxTalls, compose, composeAround, shapeAt, shapeOfCell,
-    suitsTallCell, suitsWideCell, assign,
+    suitsTallCell, suitsWideCell, isTooSmall, assign,
   };
 })();

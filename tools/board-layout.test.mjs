@@ -26,6 +26,29 @@ function assertTiles(layout, count) {
   assert.deepEqual(covered, new Array(count).fill(1));
 }
 
+test('only a clearly low resolution image is too small for a big cell', () => {
+  assert.equal(BoardLayout.isTooSmall(24, 32, 360, 578), true);       // an icon, two positions high
+  assert.equal(BoardLayout.isTooSmall(357, 336, 720, 578), true);
+  assert.equal(BoardLayout.isTooSmall(717, 377, 720, 578), false);    // x1.53
+  assert.equal(BoardLayout.isTooSmall(1920, 1080, 3840, 2160), false);
+});
+
+test('a small image gets a big cell only when nothing else is left', () => {
+  const isSmall = path => path.startsWith('small');
+  for (let roll = 0; roll < 500; roll++) {
+    const layout = BoardLayout.compose(4, 4, 16, BoardLayout.mergeBlocks(4, 4, 16, 2), { tall: 1, wide: 1 });
+    const total = layout.slotCount;
+    const big = total - layout.cells.filter(cell => !BoardLayout.shapeOfCell(cell)).length;
+    for (const sharp of [big, big - 1]) {
+      const contents = Array.from({ length: total }, (_, i) => `${i < sharp ? 'sharp' : 'small'}-${i}`);
+      const slots = BoardLayout.assign(layout, total, new Map(), contents, () => '', isSmall);
+      assert.deepEqual([...slots].sort(), [...contents].sort());
+      const smallInBig = slots.filter((path, i) => BoardLayout.shapeAt(layout, i) && isSmall(path)).length;
+      assert.equal(smallInBig, big - sharp);
+    }
+  }
+});
+
 test('every board tiles its positions exactly once, with the cells it was asked for', () => {
   for (let count = 4; count <= 99; count++) {
     const { cols, rows } = dimensions(count);

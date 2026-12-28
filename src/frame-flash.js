@@ -9,6 +9,9 @@
 const frameFlash = (() => {
   const FLASH_MS = 520;
   const MARKS_MS = 420;
+  // How a quiet mark looks: these corner ones, and the one for the end of a drag (board-motion.js).
+  // It comes in from `from` to `to` px off the border.
+  const MARK = { rgb: '196, 196, 196', opacity: 0.75, width: 2, from: 3, to: 9, filter: 'drop-shadow(0 0 1px rgba(0, 0, 0, 0.9))' };
   const running = new Map(); // host -> its frame
 
   // The opened image has no motion.isOn (animations.js), so this reads the same switch.
@@ -46,18 +49,18 @@ const frameFlash = (() => {
   // Nothing to recenter: it is centered already.
   function centered(host) {
     if (!host || !isOn('recenter')) return;
-    const line = 'linear-gradient(#c4c4c4, #c4c4c4)';
+    const line = `linear-gradient(rgb(${MARK.rgb}) 0 0)`;
     const corners = ['0 0', '100% 0', '0 100%', '100% 100%'];
     show(host, {
-      background: [...corners.map(at => `${line} ${at} / 14px 2px no-repeat`),
-        ...corners.map(at => `${line} ${at} / 2px 14px no-repeat`)].join(', '),
-      filter: 'drop-shadow(0 0 1px rgba(0, 0, 0, 0.9))',
+      background: [...corners.map(at => `${line} ${at} / 14px ${MARK.width}px no-repeat`),
+        ...corners.map(at => `${line} ${at} / ${MARK.width}px 14px no-repeat`)].join(', '),
+      filter: MARK.filter,
     }, [
-      { opacity: 0, inset: '3px' },
-      { opacity: 0.75, inset: '9px', offset: 0.45 },
-      { opacity: 0, inset: '9px' },
+      { opacity: 0, inset: `${MARK.from}px` },
+      { opacity: MARK.opacity, inset: `${MARK.to}px`, offset: 0.45 },
+      { opacity: 0, inset: `${MARK.to}px` },
     ], { duration: MARKS_MS, easing: 'ease-out' });
   }
 
-  return { flash, centered, clear, isOn };
+  return { MARK, flash, centered, clear, isOn };
 })();

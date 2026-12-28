@@ -30,7 +30,7 @@ Super Image Viewer is a Tauri desktop app for browsing image folders as randomiz
 - `src/worlds.js` - Worlds mode: the tab, the caption and the details panel.
 - `src/autocrop.js` - picks the cut for a given cell shape.
 - `src/board-layout.js` - where the merged, tall and wide cells of a board go (`node --test tools/board-layout.test.mjs`).
-- `src-tauri/src/image_shape.rs` - reads image sizes, for the tall and wide cells.
+- `src-tauri/src/image_shape.rs` - reads image sizes, for the tall and wide cells and to keep low resolution images out of big ones.
 - `src-tauri/tauri.conf.json` - Tauri app configuration.
 
 ## Development

@@ -502,7 +502,7 @@ function expectedSlotCount(count = state.imageCount) {
   const merges = merging ? (maxMergesFor(count) * state.mergeRatio) / 100 : 0;
   const free = count - merges * MERGE_SPAN * MERGE_SPAN;
   const { cols, rows } = gridDimensions(count);
-  const wide = BoardLayout.suitsWideCell(16, 9, boardCellAspect(cols, rows)) ? (state.wideCells && (1 + state.wideCells) / 2) : 0;
+  const wide = BoardLayout.suitsWideCell(16, 9, boardCellSize(cols, rows).aspect) ? (state.wideCells && (1 + state.wideCells) / 2) : 0;
   const pairs = Math.min(free / 2, portraitsWanted() + wide);
   return Math.max(1, Math.round(count - merges * (MERGE_SPAN * MERGE_SPAN - 1) - pairs));
 }
@@ -683,9 +683,9 @@ function drawBoard(chronoOffset = state.chronoOffset, worldId = worldMode.boardI
   const blocks   = rollMergeBlocks(count);
   // Merged cells can fill the whole grid. A board that has to have tall ones, or room for a locked image
   // that takes two positions, gives up some of them.
-  const cellAspect = boardCellAspect(cols, rows);
+  const cell = boardCellSize(cols, rows);
   const locks = { tall: 0, wide: 0, '': 0 };
-  for (const path of state.lockedImages.keys()) locks[bigCellFor(path, cellAspect)]++;
+  for (const path of state.lockedImages.keys()) locks[bigCellFor(path, cell)]++;
   const must = {
     tall: state.tallCells === 'off' ? 0 : Math.max(portraitsWanted(), locks.tall),
     wide: state.wideCells ? locks.wide : 0,
@@ -705,19 +705,22 @@ function drawBoard(chronoOffset = state.chronoOffset, worldId = worldMode.boardI
   const imgN      = total - empties;
   const freshImgN = Math.max(0, imgN - lockedCount);
 
-  const paths = usesBlendPool()
-    ? pickBlendPaths(freshImgN, lockedPaths, chronoOffset)
+  const pick = (n, exclude) => (usesBlendPool()
+    ? pickBlendPaths(n, exclude, chronoOffset)
     : state.displayMode === 'random'
-      ? pickRandomFrom(source, freshImgN, lockedPaths)
-      : pickChronoFrom(source, freshImgN, worldId ? 0 : chronoOffset, lockedPaths);
+      ? pickRandomFrom(source, n, exclude)
+      : pickChronoFrom(source, n, worldId ? 0 : chronoOffset, exclude));
+  const paths = pick(freshImgN, lockedPaths);
+  // The next ones in line, for a board that has to split merged cells (`composeBoard`).
+  const reserves = pick(blocks.length * (MERGE_SPAN * MERGE_SPAN - 1), new Set([...lockedPaths, ...paths]));
 
   const maxTalls = state.tallCells === 'off' ? 0 : BoardLayout.maxTalls(cols, rows, count, blocks);
   const maxWides = state.wideCells ? Math.max(must.wide, 1 + Math.floor(Math.random() * state.wideCells)) : 0;
   const spares = maxTalls || maxWides
-    ? pickEvenlyFrom(source, SPARE_SHAPES, new Set([...lockedPaths, ...paths]))
+    ? pickEvenlyFrom(source, SPARE_SHAPES, new Set([...lockedPaths, ...paths, ...reserves]))
     : [];
   return {
-    count, cols, rows, blocks, empties, paths, spares, maxTalls, maxWides, chronoOffset,
+    count, cols, rows, blocks, empties, paths, reserves, spares, maxTalls, maxWides, chronoOffset,
     // Portraits fetched from the rest of the pool, for a board that has to have some (`findPortraits`).
     portraitsWanted: Math.min(portraitsWanted(), maxTalls),
     portraits: null,
@@ -735,9 +738,10 @@ function drawBoard(chronoOffset = state.chronoOffset, worldId = worldMode.boardI
 // holding one without the other holds a board it cannot render.
 function composeBoard(draw) {
   const { count, cols, rows, blocks } = draw;
-  const cellAspect = boardCellAspect(cols, rows);
+  const cell = boardCellSize(cols, rows);
   const limit = { tall: draw.maxTalls, wide: draw.maxWides };
-  const fits = path => (path ? bigCellFor(path, cellAspect) : '');
+  const fits = path => (path ? bigCellFor(path, cell) : '');
+  const isSmall = path => isTooSmallFor(path, cell, 'large');
   const random = state.displayMode === 'random';
 
   // Hand out positions (a merged block counts as one) until the board is full. An image in a tall or a wide
@@ -803,7 +807,18 @@ function composeBoard(draw) {
   const wanted = new Map([...reserved].map(([index, path]) => [index, shapeOf(path)]));
   const layout = wanted.size ? BoardLayout.composeAround(cols, rows, count, blocks, base, wanted) : base;
   const blanks = Math.max(0, total - reserved.size - fresh.length);
-  const slots = BoardLayout.assign(layout, total, reserved, [...fresh, ...Array(blanks).fill(null)], shapeOf);
+  // Too few images that are sharp enough for the merged cells: split one into four plain cells.
+  const forMerged = blanks + fresh.filter(path => !shapeOf(path) && !isSmall(path)).length;
+  if (forMerged < blocks.length) {
+    const extra = MERGE_SPAN * MERGE_SPAN - 1;
+    return composeBoard({
+      ...draw,
+      blocks: blocks.slice(0, -1),
+      paths: [...draw.paths, ...draw.reserves.slice(0, extra)],
+      reserves: draw.reserves.slice(extra),
+    });
+  }
+  const slots = BoardLayout.assign(layout, total, reserved, [...fresh, ...Array(blanks).fill(null)], shapeOf, isSmall);
   return { slots, layout };
 }
 
@@ -824,11 +839,11 @@ const imageShapes = new Map();    // path -> {w, h} as shown; 0x0 for one that c
 const cropsAsked = new Set();     // paths whose crop was looked up along with their shape
 const measuredCuts = new Map();   // path -> what `measuredCut` made of the two, until the crop changes
 
-// Width / height of one grid position, which decides whether a big cell suits a picture.
-function boardCellAspect(cols, rows) {
-  const width = imageGrid.clientWidth || window.innerWidth;
-  const height = imageGrid.clientHeight || window.innerHeight;
-  return (width / cols) / (height / rows);
+// One grid position, which decides whether a big cell suits a picture.
+function boardCellSize(cols, rows) {
+  const w = (imageGrid.clientWidth || window.innerWidth) / cols;
+  const h = (imageGrid.clientHeight || window.innerHeight) / rows;
+  return { w, h, aspect: w / h };
 }
 
 const sizeOf = ([l, t, r, b]) => ({ w: r - l, h: b - t });
@@ -854,20 +869,33 @@ function measuredCut(path) {
   return cut;
 }
 
+// Whether an image is clearly too low in resolution for a big cell. `size` is the part of it that is shown.
+// One whose size is not known counts as fine.
+function isTooSmallFor(path, cell, shape, size = measuredCut(path)?.whole) {
+  if (!size) return false;
+  const pixels = window.devicePixelRatio || 1;
+  const width = cell.w * pixels * (shape === 'tall' ? 1 : 2);
+  const height = cell.h * pixels * (shape === 'wide' ? 1 : 2);
+  return BoardLayout.isTooSmall(size.w, size.h, width, height);
+}
+
 // 'tall' or 'wide' for an image that such a cell shows better than a plain one, else ''.
-function bigCellFor(path, cellAspect) {
+function bigCellFor(path, cell) {
+  const cellAspect = cell.aspect;
   const cut = measuredCut(path);
   if (!cut) return '';
   const { whole, upright, faceHeight } = cut;
   const isTall = size => size && BoardLayout.suitsTallCell(size.w, size.h, cellAspect);
-  if (isTall(whole) || isTall(upright)) return 'tall';
+  const tall = [whole, upright].find(isTall);
+  if (tall) return isTooSmallFor(path, cell, 'tall', tall) ? '' : 'tall';
   // Not where a face is taller than what a wide cell shows of the picture.
-  return BoardLayout.suitsWideCell(whole.w, whole.h, cellAspect) && faceHeight * 2 * cellAspect < whole.w ? 'wide' : '';
+  return BoardLayout.suitsWideCell(whole.w, whole.h, cellAspect) && faceHeight * 2 * cellAspect < whole.w
+    && !isTooSmallFor(path, cell, 'wide') ? 'wide' : '';
 }
 
 function unmeasured(draw) {
-  if (!draw.maxTalls && !draw.maxWides) return [];
-  return [...draw.locked, ...draw.paths, ...draw.spares]
+  if (!draw.maxTalls && !draw.maxWides && !draw.blocks.length) return [];
+  return [...draw.locked, ...draw.paths, ...draw.reserves, ...draw.spares]
     .filter(path => !imageShapes.has(path) || (appSettings.autoCropUi && !cropsAsked.has(path)));
 }
 
@@ -885,8 +913,8 @@ async function prepareDraw(draw) {
 // Portraits for a board that has too few: from the ones met so far, and by measuring more of the pool when
 // those run out. None that is still in the history, or the same few would come round all the time.
 async function findPortraits(draw) {
-  const cellAspect = boardCellAspect(draw.cols, draw.rows);
-  const isPortrait = path => bigCellFor(path, cellAspect) === 'tall';
+  const cell = boardCellSize(draw.cols, draw.rows);
+  const isPortrait = path => bigCellFor(path, cell) === 'tall';
   const missing = draw.portraitsWanted - [...draw.locked, ...draw.paths].filter(isPortrait).length;
   if (missing <= 0) return [];
   const used = new Set([...draw.locked, ...draw.paths, ...hist.stack.flatMap(entry => entry.slots)]);
@@ -2246,7 +2274,7 @@ function shuffleCurrent() {
   if (!state.displayedSlots.length) return;
   claimBoard();
   let slots = [...state.displayedSlots];
-  if (state.displayedLayout?.tall || state.displayedLayout?.wide) {
+  if (state.displayedLayout) {
     slots = shuffleWithBigCells(state.displayedLayout, slots);
   } else {
     // Shuffle only the positions that aren't locked, so pinned cells hold both
@@ -2268,8 +2296,9 @@ function shuffleCurrent() {
   announce('Shuffled the current set');
 }
 
-// With tall and wide cells the images cannot simply trade places: portraits would end up in the plain cells.
-// The big cells move instead, and each image goes back to a cell of its shape.
+// With big cells the images cannot simply trade places: portraits would end up in the plain cells, and low
+// resolution images in the merged ones. The tall and wide cells move instead, and each image goes back to a
+// cell of its shape.
 function shuffleWithBigCells(layout, current) {
   const { cols, rows, tall, wide } = layout;
   const merges = layout.cells.filter(cell => BoardLayout.shapeOfCell(cell) === 'large');
@@ -2285,7 +2314,8 @@ function shuffleWithBigCells(layout, current) {
   const next = wanted.size ? BoardLayout.composeAround(cols, rows, count, merges, base, wanted) : base;
   state.displayedLayout = next;
   const contents = current.filter((path, i) => !locked.has(i));
-  return BoardLayout.assign(next, current.length, locked, contents, shapeOf);
+  const cell = boardCellSize(cols, rows);
+  return BoardLayout.assign(next, current.length, locked, contents, shapeOf, path => isTooSmallFor(path, cell, 'large'));
 }
 
 // ==============================
@@ -5020,16 +5050,20 @@ function restoreToHistory(hits, path) {
 }
 
 // Pick a fresh image from the current pool that isn't already on screen.
-// `index` is the slot it goes into: a tall or a wide cell gets another image of its shape where one is known.
+// `index` is the slot it goes into: a tall or a wide cell gets another image of its shape where one is known, and
+// a merged one an image known to be sharp enough, rather one that has not been on a board lately.
 function pickReplacementImage(shownPaths, index) {
   const source = boardSource();
   const layout = state.displayedLayout;
   const shape = BoardLayout.shapeAt(layout, index);
-  if (shape === 'tall' || shape === 'wide') {
-    const cellAspect = boardCellAspect(layout.cols, layout.rows);
-    const fitting = source
-      .filter(({ path }) => !shownPaths.has(path) && imageShapes.has(path) && bigCellFor(path, cellAspect) === shape);
-    if (fitting.length) return fitting[Math.floor(Math.random() * fitting.length)].path;
+  if (shape) {
+    const cell = boardCellSize(layout.cols, layout.rows);
+    const suits = path => (shape === 'large' ? !isTooSmallFor(path, cell, shape) : bigCellFor(path, cell) === shape);
+    const fitting = source.filter(({ path }) => !shownPaths.has(path) && imageShapes.has(path) && suits(path));
+    const seen = new Set(hist.stack.flatMap(entry => entry.slots));
+    const unseen = fitting.filter(({ path }) => !seen.has(path));
+    const from = unseen.length ? unseen : fitting;
+    if (from.length) return from[Math.floor(Math.random() * from.length)].path;
   }
   return pickRandomFrom(source, 1, shownPaths)[0] || null;
 }
@@ -6558,7 +6592,7 @@ motion.menu(document.getElementById('animation-menu'), [
   { id: 'recenter', label: 'Recenter flash', title: 'The border of an image flashes when it is recentered, and small corner marks show when it was centered already' },
   { id: 'glide', label: 'Recenter glide', title: 'A recentered image glides back instead of jumping' },
   { id: 'swap', label: 'Swap slide', title: 'Two swapped images slide into each other\'s places' },
-  { id: 'edge', label: 'Pan edge', title: 'A line lights up on the side where a dragged image can move no further' },
+  { id: 'edge', label: 'Pan edge', title: 'A small grey mark shows on the side where a dragged image can move no further' },
   { id: 'lock', label: 'Lock frame', title: 'Locking draws the amber frame and unlocking fades it, instead of a message' },
   { id: 'hide', label: 'Hide fade', title: 'An image that leaves the board shrinks away before the next one fades in' },
   { id: 'undo', label: 'Undo flash', title: 'The image that an undo brought back flashes' },
