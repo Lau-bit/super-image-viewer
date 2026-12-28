@@ -107,6 +107,12 @@ window.viewerAPI = {
     naturalH: naturalHeight,
     veiled,
   }),
+  // The path of an image whose own window has closed. For this window only: a plain listen hears
+  // what was sent to the others too.
+  onImageWindowClosed: (callback) => {
+    const { label } = tauri.webviewWindow.getCurrentWebviewWindow();
+    return listen('image-window-closed', event => callback(event.payload), { target: { kind: 'WebviewWindow', label } });
+  },
   getAssignedImagePath: () => invoke('get_assigned_image_path'),
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
   viewLogShow: () => invoke('view_log_show').catch(() => {}),

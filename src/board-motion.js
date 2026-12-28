@@ -1,7 +1,7 @@
 // Motion on the board (Settings > Animations): frames that draw themselves (favorite,
 // lock), a new set that comes in as one quick wave, tiles that trade places or leave,
-// and a line where a dragged image can go no further. No wave in a slideshow,
-// which changes by itself. The feel and the switches are animations.js's. It all runs
+// and small marks where an image can be dragged or zoomed no further. No wave when the
+// slideshow changes the board by itself: that is slideshow-change.js. The feel and the switches are animations.js's. It all runs
 // through element.animate(), which the reduced-motion rule in styles.css (always on
 // where Windows' animations are off) leaves alone: the switches decide.
 'use strict';
@@ -21,6 +21,9 @@ const boardMotion = (() => {
   function clear() {
     frame?.remove();
     frame = null;
+    clearTimeout(limit?.timer);
+    limit?.marks.remove();
+    limit = null;
   }
 
   const SLIDE_MS = 260;
@@ -92,21 +95,71 @@ const boardMotion = (() => {
 
   const RISE_MS = 160;
 
-  // A clicked tile rises out of the board, over its neighbours, and stays up until its window is on
-  // screen (`opened` settles); then it is flat at once, with no way down. It grows away from the
+  // A tile lying in the board, and raised out of it over its neighbours. It grows away from the
   // board's edges, which would cut it off.
-  function lift(cell, opened) {
-    if (!motion.isOn('open')) return;
+  function raised(cell) {
     const grid = cell.parentNode.getBoundingClientRect();
     const box = cell.getBoundingClientRect();
     const along = (at, room) => (room > 1 ? Math.min(100, Math.max(0, (at / room) * 100)) : 50);
     const transformOrigin = `${along(box.left - grid.left, grid.width - box.width)}% ${along(box.top - grid.top, grid.height - box.height)}%`;
     const always = { zIndex: 5, transformOrigin };
-    const rise = cell.animate([
-      { ...always, scale: '1', boxShadow: '0 0 0 rgba(0, 0, 0, 0)', filter: 'brightness(1)', easing: motion.LEAD },
-      { ...always, scale: '1.06', boxShadow: '0 14px 32px rgba(0, 0, 0, 0.75)', filter: 'brightness(1.08)' },
-    ], { duration: RISE_MS, fill: 'forwards' });
+    return {
+      flat: { ...always, scale: '1', boxShadow: '0 0 0 rgba(0, 0, 0, 0)', filter: 'brightness(1)' },
+      up: { ...always, scale: '1.06', boxShadow: '0 14px 32px rgba(0, 0, 0, 0.75)', filter: 'brightness(1.08)' },
+    };
+  }
+
+  // A clicked tile rises and stays up until its window is on screen (`opened` settles); then it is
+  // flat at once, with no way down.
+  function lift(cell, opened) {
+    if (!motion.isOn('open')) return;
+    const { flat, up } = raised(cell);
+    const rise = cell.animate([{ ...flat, easing: motion.LEAD }, up], { duration: RISE_MS, fill: 'forwards' });
     Promise.allSettled([rise.finished, opened]).then(() => rise.cancel());
+  }
+
+  // The same backwards, when its image closes: up at once, a moment there, and set down.
+  const HELD_MS = 90;
+  const LEAD_BACKWARDS = 'cubic-bezier(0.7, 0, 0.84, 0)';
+  function setDown(cell) {
+    if (!motion.isOn('close')) return;
+    const { flat, up } = raised(cell);
+    const duration = HELD_MS + RISE_MS;
+    cell.animate([up, { ...up, offset: HELD_MS / duration, easing: LEAD_BACKWARDS }, flat], duration);
+  }
+
+  // The images that have a window of their own now. Their tiles wear a small grey corner.
+  const openImages = new Set();
+  function markOpen() {
+    for (const cell of cells()) {
+      const mark = cell.querySelector('.open-mark');
+      const wanted = motion.isOn('opened') && openImages.has(pathOf(cell));
+      if (!wanted) mark?.remove();
+      else if (!mark) {
+        const { rgb, opacity, width, to, filter } = frameFlash.MARK;
+        const line = `${width}px solid rgba(${rgb}, ${opacity})`;
+        const corner = document.createElement('div');
+        corner.className = 'open-mark';
+        corner.setAttribute('aria-hidden', 'true');
+        Object.assign(corner.style, {
+          position: 'absolute', right: `${to}px`, bottom: `${to}px`, width: '14px', height: '14px',
+          borderRight: line, borderBottom: line, filter, zIndex: 3, pointerEvents: 'none',
+        });
+        cell.append(corner);
+      }
+    }
+  }
+
+  function imageOpened(path) {
+    openImages.add(path);
+    markOpen();
+  }
+
+  function imageClosed(path) {
+    openImages.delete(path);
+    markOpen();
+    const cell = tileOf(path); // the board may have moved on
+    if (cell) setDown(cell);
   }
 
   // The image of `cell` shrinks away over the grid. Returns what brings in the next one,
@@ -166,6 +219,41 @@ const boardMotion = (() => {
       .finished.then(() => line.remove());
   }
 
+  // Scrolling can zoom an image no further: the marks of a drag's end, on all four sides. They arrive the
+  // way the image was going, in from the border when it can get no smaller (`out`) and out towards it
+  // when it can get no larger, and stay for as long as the scrolling goes on.
+  let limit = null; // { cell, out, marks, timer }
+  function zoomLimit(cell, { out }) {
+    if (!motion.isOn('limit')) return;
+    if (limit && (limit.cell !== cell || limit.out !== out)) zoomLimitOff();
+    if (!limit) {
+      const { rgb, opacity, width, from, to, filter } = frameFlash.MARK;
+      const marks = document.createElement('div');
+      marks.className = 'zoom-limit';
+      marks.setAttribute('aria-hidden', 'true');
+      const mark = (at, size) => `linear-gradient(rgb(${rgb}) 0 0) ${at} / ${size} no-repeat`;
+      const [across, down] = [`${EDGE_MARK_LENGTH}px ${width}px`, `${width}px ${EDGE_MARK_LENGTH}px`];
+      Object.assign(marks.style, {
+        position: 'absolute', inset: `${to}px`, opacity, filter, zIndex: 3, pointerEvents: 'none',
+        background: [mark('50% 0', across), mark('50% 100%', across), mark('0 50%', down), mark('100% 50%', down)].join(', '),
+      });
+      cell.append(marks);
+      marks.animate([{ opacity: 0, inset: `${out ? from : 2 * to}px`, offset: 0 }], { duration: 150, easing: 'ease-out' });
+      limit = { cell, out, marks };
+    }
+    clearTimeout(limit.timer);
+    limit.timer = setTimeout(zoomLimitOff, 260);
+  }
+
+  function zoomLimitOff() {
+    if (!limit) return;
+    const { marks, timer } = limit;
+    limit = null;
+    clearTimeout(timer);
+    marks.animate([{ opacity: 0, offset: 1 }], { duration: 260, easing: 'ease-out', fill: 'forwards' })
+      .finished.then(() => marks.remove(), () => {});
+  }
+
   // Run `render`, which puts a new set on the grid, and bring in what it changed from
   // the top left to the bottom right. A tile that stayed (a locked one) stays still.
   function wave(render) {
@@ -181,5 +269,8 @@ const boardMotion = (() => {
     }
   }
 
-  return { favorited, locked, unlocked, swapped, lift, leave, edge, edgeOff, wave, clear };
+  return {
+    favorited, locked, unlocked, swapped, lift, imageOpened, imageClosed, markOpen, leave,
+    edge, edgeOff, zoomLimit, zoomLimitOff, wave, clear,
+  };
 })();

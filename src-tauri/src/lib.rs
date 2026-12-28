@@ -3031,12 +3031,16 @@ async fn open_image_window(
             return;
         }
         let state = app_for_cleanup.state::<AppState>();
-        state.image_paths.lock().unwrap().remove(&label_for_cleanup);
-        state
+        let path = state.image_paths.lock().unwrap().remove(&label_for_cleanup);
+        let owner = state
             .image_owners
             .lock()
             .unwrap()
             .remove(&label_for_cleanup);
+        // The tile it was opened from answers (boardMotion.imageClosed).
+        if let (Some(path), Some(owner)) = (path, owner) {
+            let _ = app_for_cleanup.emit_to(owner.as_str(), "image-window-closed", path);
+        }
     });
 
     Ok(())

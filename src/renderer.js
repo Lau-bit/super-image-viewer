@@ -993,7 +993,13 @@ function restoreEntry(entry, options = {}) {
   // Replaying an older board puts an older country back on screen; the labels must follow it back.
   worldMode.boardId = entry.setId ?? null;
   setDisplayedSet(entry.setId ?? null);
-  renderGrid(state.displayedSlots, options);
+  if (options.byItself) turnByItself(state.displayedSlots);
+  else renderGrid(state.displayedSlots, options);
+}
+
+// The board the slideshow went on to with nobody asking: see slideshow-change.js.
+function turnByItself(slots) {
+  slideshowChange.play(slots, () => renderGrid(slots), clearImageManualZoom);
 }
 
 // Point every country-facing label at `setId` and repaint them. One place, because the folder
@@ -1423,6 +1429,7 @@ function flushImageLoadFailures() {
 // override work for every cell.
 function clearGridCells() {
   claimBoard();
+  slideshowChange.finish();
   for (const img of imageGrid.querySelectorAll('img')) deleteImageManualZoom(img);
   imageGrid.textContent = '';
   state.displayedLayout = null;
@@ -1434,6 +1441,7 @@ function renderGrid(slots, options = {}) {
   // Menu actions capture the image path present when the menu opens. Any grid
   // render can replace that image, so dismiss the menu before changing cells.
   closeGridContextMenu({ restoreFocus: true });
+  slideshowChange.finish();
   boardMotion.clear();
   frameFlash.clear();
   const stagger = !!options.stagger && !prefersReducedMotion();
@@ -1509,6 +1517,7 @@ function renderGrid(slots, options = {}) {
   applyZoomFillToImages();
   // A tile that stayed may have got its labels since it was drawn.
   refreshVeils();
+  boardMotion.markOpen();
   enrichAccessibleOcr();
 
   if (!pendingImageUpdates.length) return;
@@ -1974,8 +1983,10 @@ function attachCellInteractions(cell) {
     e.preventDefault();
     const rest = restingPan(img, cell);
     const current = imageManualZoom.get(img) || rest;
-    const nextScale = clamp(current.scale * Math.exp(-e.deltaY * MANUAL_WHEEL_ZOOM_FACTOR),
-      Math.min(1, rest.scale), MANUAL_ZOOM_MAX);
+    const wanted = current.scale * Math.exp(-e.deltaY * MANUAL_WHEEL_ZOOM_FACTOR);
+    const nextScale = clamp(wanted, Math.min(1, rest.scale), MANUAL_ZOOM_MAX);
+    if (wanted === nextScale) boardMotion.zoomLimitOff();
+    else boardMotion.zoomLimit(cell, { out: wanted < nextScale });
     const rect = cell.getBoundingClientRect();
     const scaleRatio = nextScale / current.scale;
     const pointerX = e.clientX - rect.left - rect.width / 2;
@@ -2009,6 +2020,7 @@ function openFloatingImage(cell) {
   // Auto-crop is for the grid only: an opened image is always whole, and its window has that shape.
   const opened = window.viewerAPI
     .openImageWindow(path, rect, img.naturalWidth, img.naturalHeight, isVeiled(path) && !document.body.classList.contains('reveal-held'))
+    .then(() => boardMotion.imageOpened(path))
     .catch(error => {
       console.error('Failed to open image window:', error);
       showToast('Failed to open image');
@@ -2108,6 +2120,11 @@ function preparesNextBoardEarly() {
 }
 
 function startSlideshowPreload() {
+  // Decoding a whole board would make this one's fades stutter.
+  if (slideshowChange.isRunning()) {
+    state.slideshowPreloadTimer = setTimeout(startSlideshowPreload, 500);
+    return;
+  }
   state.slideshowPreloadTimer = null;
   if (!state.slideshow && !preparesNextBoardEarly()) return;
   if (document.hidden || !state.allImages.length) return;
@@ -2165,13 +2182,14 @@ function takeSlideshowPreloadPlan() {
   return preload;
 }
 
-function showPreparedBoard(plan) {
+function showPreparedBoard(plan, { byItself } = {}) {
   claimBoard();
   noteBoard(plan.worldId ?? null, true);
   state.chronoOffset = plan.chronoOffset;
   state.displayedSlots = [...plan.slots];
   state.displayedLayout = plan.layout || null;
-  if (state.slideshow) renderGrid(state.displayedSlots, { stagger: true });
+  if (byItself) turnByItself(state.displayedSlots);
+  else if (state.slideshow) renderGrid(state.displayedSlots, { stagger: true });
   else boardMotion.wave(() => renderGrid(state.displayedSlots));
   pushHistory(state.displayedSlots, state.chronoOffset);
   rescheduleSlideshowTick();
@@ -2187,7 +2205,7 @@ function refresh(options = {}) {
   if (options.rotate && state.displayMode === 'random' && !state.slideshowPreload?.fromHistory) {
     const plan = takeSlideshowPreloadPlan();
     if (plan) {
-      showPreparedBoard(plan);
+      showPreparedBoard(plan, options);
       return;
     }
   }
@@ -2216,7 +2234,8 @@ function showDrawnBoard(draw, options) {
   noteBoard(draw.worldId, options.rotate || options.isNew);
   state.displayedSlots = slots;
   state.displayedLayout = layout;
-  if (!state.slideshow && (options.rotate || options.isNew)) boardMotion.wave(() => renderGrid(slots, options));
+  if (options.byItself) turnByItself(slots);
+  else if (!state.slideshow && (options.rotate || options.isNew)) boardMotion.wave(() => renderGrid(slots, options));
   else renderGrid(slots, options);
   pushHistory(slots, state.chronoOffset);
   rescheduleSlideshowTick();
@@ -2244,17 +2263,18 @@ function navSetSuffix() {
   return set ? ` — ${set.country || set.title}` : '';
 }
 
-function navigateForward() {
+// `byItself`: the slideshow's turn, not a key or a button.
+function navigateForward({ byItself = false } = {}) {
   if (hist.pos < hist.stack.length - 1) {
     // Re-play a set from history
     hist.pos++;
-    restoreEntry(hist.stack[hist.pos], { stagger: state.slideshow });
+    restoreEntry(hist.stack[hist.pos], { stagger: state.slideshow, byItself });
     syncNavButtons();
     if (!state.slideshow) announce(`Next set${navSetSuffix()}`);
   } else {
     const plan = takeSlideshowPreloadPlan();
     if (plan) {
-      showPreparedBoard(plan);
+      showPreparedBoard(plan, { byItself });
       return;
     }
 
@@ -2262,7 +2282,7 @@ function navigateForward() {
     if (state.displayMode === 'chrono') {
       state.chronoOffset = nextChronoOffset();
     }
-    refresh({ stagger: state.slideshow, rotate: true });
+    refresh({ stagger: state.slideshow, rotate: true, byItself });
   }
   rescheduleSlideshowTick();
 }
@@ -2468,7 +2488,7 @@ function deferSlideshowTick() {
   if (!state.slideshow) return;
   state.slideshowTimer = setTimeout(() => {
     if (!state.slideshow) return;
-    navigateForward();
+    navigateForward({ byItself: true });
   }, state.slideshowDuration);
 }
 
@@ -6597,7 +6617,12 @@ motion.menu(document.getElementById('animation-menu'), [
   { id: 'hide', label: 'Hide fade', title: 'An image that leaves the board shrinks away before the next one fades in' },
   { id: 'undo', label: 'Undo flash', title: 'The image that an undo brought back flashes' },
   { id: 'open', label: 'Open lift', title: 'A tile rises out of the board when its image is opened' },
+  { id: 'close', label: 'Close lift', title: 'A tile is set back down on the board when its image is closed' },
+  { id: 'opened', label: 'Open mark', title: 'A small grey corner marks a tile while its image is open' },
+  { id: 'limit', label: 'Zoom limit', title: 'Small grey marks show when scrolling can zoom an image no further in or out' },
 ], 'settings-btn');
+document.getElementById('animation-menu').addEventListener('click', () => boardMotion.markOpen());
+window.viewerAPI.onImageWindowClosed(boardMotion.imageClosed);
 
 btnModeRandom.addEventListener('click', () => setDisplayMode('random'));
 btnModeChrono.addEventListener('click', () => setDisplayMode('chrono'));
@@ -7132,6 +7157,7 @@ document.addEventListener('keydown', e => {
   if ((e.key === 'f' || e.key === 'F') && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
     const focusedCell = focused && focused.closest ? focused.closest('.grid-cell') : null;
     const cell = hoveredCell || focusedCell;
+    if (slideshowChange.interrupt(cell)) return;
     const img = cell && !cell.classList.contains('empty-slot') ? cell.querySelector('img') : null;
     const path = img && img.getAttribute('data-src');
     if (path) {
