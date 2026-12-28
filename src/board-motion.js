@@ -6,6 +6,8 @@
 // where Windows' animations are off) leaves alone: the switches decide.
 'use strict';
 
+localStorage.removeItem('abc:open-lift'); // the finished ABC test's choice; this line can go in 2027
+
 const boardMotion = (() => {
   const NS = 'http://www.w3.org/2000/svg';
   const DRAW_MS = 320;
@@ -88,15 +90,23 @@ const boardMotion = (() => {
     come(b, boxB, boxA);
   }
 
-  // A clicked tile rises out of the board, over its neighbours, while its window opens. It grows
-  // away from the board's edges, which would cut it off. How it comes back is in open-lift.js.
+  const RISE_MS = 160;
+
+  // A clicked tile rises out of the board, over its neighbours, and stays up until its window is on
+  // screen (`opened` settles); then it is flat at once, with no way down. It grows away from the
+  // board's edges, which would cut it off.
   function lift(cell, opened) {
     if (!motion.isOn('open')) return;
     const grid = cell.parentNode.getBoundingClientRect();
     const box = cell.getBoundingClientRect();
     const along = (at, room) => (room > 1 ? Math.min(100, Math.max(0, (at / room) * 100)) : 50);
     const transformOrigin = `${along(box.left - grid.left, grid.width - box.width)}% ${along(box.top - grid.top, grid.height - box.height)}%`;
-    openLift.play(cell, transformOrigin, opened);
+    const always = { zIndex: 5, transformOrigin };
+    const rise = cell.animate([
+      { ...always, scale: '1', boxShadow: '0 0 0 rgba(0, 0, 0, 0)', filter: 'brightness(1)', easing: motion.LEAD },
+      { ...always, scale: '1.06', boxShadow: '0 14px 32px rgba(0, 0, 0, 0.75)', filter: 'brightness(1.08)' },
+    ], { duration: RISE_MS, fill: 'forwards' });
+    Promise.allSettled([rise.finished, opened]).then(() => rise.cancel());
   }
 
   // The image of `cell` shrinks away over the grid. Returns what brings in the next one,
