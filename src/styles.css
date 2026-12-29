@@ -389,20 +389,22 @@ body.ui-hidden #folder-panel {
   white-space: nowrap;
 }
 
-.folder-mode-tab.active {
+/* The mode in use has colours of its own, below. */
+.folder-mode-tab.active:not(.current-mode) {
   background: var(--accent) !important;
   border-color: var(--accent) !important;
   color: var(--lens-ink, #fff) !important;
 }
 
-.folder-mode-tab.current-mode {
-  background: var(--mode-current) !important;
-  border-color: #ffd166 !important;
-  color: #111 !important;
+/* No !important here: it would beat the animation that slides this mark to another mode. */
+#toolbar #folder-mode-tabs .folder-mode-tab.current-mode {
+  background: var(--mode-current);
+  border-color: #ffd166;
+  color: #111;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--mode-current) 22%, transparent);
 }
 
-.folder-mode-tab.current-mode.active {
+#toolbar #folder-mode-tabs .folder-mode-tab.current-mode.active {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--mode-current) 32%, transparent);
 }
 

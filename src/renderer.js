@@ -2691,12 +2691,29 @@ function renderFolderButton() {
   );
 }
 
-function renderFolderPanelSections() {
-  folderModeTabs.forEach(tab => {
+// The mark of the mode in use slides over when that mode has taken effect; until then the one
+// you clicked is only lit as the one you look at.
+function markFolderMode() {
+  const tabs = [...folderModeTabs];
+  const inUse = () => tabs.find(tab => tab.classList.contains('current-mode'));
+  const was = inUse();
+  motion.segments(tabs, () => tabs.forEach(tab => {
     tab.classList.toggle('active', tab.dataset.browseMode === state.viewedBrowseMode);
     tab.classList.toggle('current-mode', tab.dataset.browseMode === state.browseMode);
     tab.setAttribute('aria-pressed', String(tab.dataset.browseMode === state.browseMode));
-  });
+  }), 'button.current-mode');
+  if (!was || was === inUse() || !motion.isOn('selectors')) return;
+  // These buttons have a ground each and the mark passes behind them: let it be seen.
+  for (const tab of tabs) {
+    if (tab !== inUse()) tab.animate([{ backgroundColor: 'transparent' }, { backgroundColor: 'transparent', offset: 0.8 }, {}], 300);
+  }
+}
+
+function renderFolderPanelSections() {
+  const order = [...folderModeTabs].map(tab => tab.dataset.browseMode);
+  const side = order.indexOf(state.viewedBrowseMode)
+    - [...folderModeTabs].findIndex(tab => tab.classList.contains('active'));
+  markFolderMode();
   folderSectionMulti.classList.toggle('visible', state.viewedBrowseMode === 'multi');
   folderSectionCategorized.classList.toggle('visible', state.viewedBrowseMode === 'categorized');
   folderSectionGeo.classList.toggle('visible', state.viewedBrowseMode === 'geo');
@@ -2711,6 +2728,8 @@ function renderFolderPanelSections() {
   renderWorldsPanel();
   renderFavoritesPanel();
   syncBlendControls();
+  // The options of the mode come in from the side of its tab.
+  motion.slide(document.querySelector('.folder-section.visible'), side);
 }
 
 // Switch the whole browse mode from the tab strip (or the G shortcut). Categorized <-> Geo reuses
@@ -6581,9 +6600,10 @@ motion.menu(document.getElementById('animation-menu'), [
   { id: 'hide', label: 'Hide fade', title: 'An image that leaves the board shrinks away before the next one fades in' },
   { id: 'undo', label: 'Undo flash', title: 'The image that an undo brought back flashes' },
   { id: 'open', label: 'Open lift', title: 'A tile rises out of the board when its image is opened' },
-  { id: 'close', label: 'Close lift', title: 'A tile is set back down on the board when its image is closed' },
+  { id: 'close', label: 'Close into tile', title: 'An image shrinks back into its tile when it is closed' },
   { id: 'opened', label: 'Open mark', title: 'A small grey corner marks a tile while its image is open' },
   { id: 'limit', label: 'Zoom limit', title: 'Small grey marks show when scrolling can zoom an image no further in or out' },
+  { id: 'selectors', label: 'Sliding folder modes', title: 'In the Folder panel the mark slides to the mode you pick, and its options come in from that side' },
 ], 'settings-btn');
 document.getElementById('animation-menu').addEventListener('click', () => boardMotion.markOpen());
 window.viewerAPI.onImageWindowClosed(boardMotion.imageClosed);
@@ -7773,6 +7793,7 @@ armStartupWatchdog();
   else clearStartupOverlay();
 
   startupDone = true;
+  motion.start(); // what startup put in place stood still; the folder modes slide from here on
   if (typesUnsaved || viewUnsaved) persistSettings();
   if (shouldAutoStartSlideshow() && state.allImages.length) {
     startSlideshow();

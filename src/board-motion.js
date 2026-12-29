@@ -6,7 +6,7 @@
 // where Windows' animations are off) leaves alone: the switches decide.
 'use strict';
 
-localStorage.removeItem('abc:open-lift'); // the finished ABC test's choice; this line can go in 2027
+for (const test of ['open-lift', 'close-lift']) localStorage.removeItem(`abc:${test}`); // finished ABC tests' choices; this line can go in 2027
 
 const boardMotion = (() => {
   const NS = 'http://www.w3.org/2000/svg';
@@ -118,14 +118,12 @@ const boardMotion = (() => {
     Promise.allSettled([rise.finished, opened]).then(() => rise.cancel());
   }
 
-  // The same backwards, when its image closes: up at once, a moment there, and set down.
-  const HELD_MS = 90;
-  const LEAD_BACKWARDS = 'cubic-bezier(0.7, 0, 0.84, 0)';
-  function setDown(cell) {
-    if (!motion.isOn('close')) return;
+  // Its image closes and shrinks back into it (image-home.js). `place` is where the image's window
+  // was, in px of this page. When that cannot be shown, the tile is up at once and set down.
+  function comeHome(cell, place) {
+    if (!motion.isOn('close') || imageHome(cell, place)) return;
     const { flat, up } = raised(cell);
-    const duration = HELD_MS + RISE_MS;
-    cell.animate([up, { ...up, offset: HELD_MS / duration, easing: LEAD_BACKWARDS }, flat], duration);
+    cell.animate([{ ...up, easing: 'ease-out' }, flat], 140);
   }
 
   // The images that have a window of their own now. Their tiles wear a small grey corner.
@@ -155,11 +153,11 @@ const boardMotion = (() => {
     markOpen();
   }
 
-  function imageClosed(path) {
+  function imageClosed(path, place) {
     openImages.delete(path);
     markOpen();
     const cell = tileOf(path); // the board may have moved on
-    if (cell) setDown(cell);
+    if (cell) comeHome(cell, place);
   }
 
   // The image of `cell` shrinks away over the grid. Returns what brings in the next one,

@@ -2815,6 +2815,34 @@ fn window_close(window: WebviewWindow) -> Result<(), String> {
     window.close().map_err(|error| error.to_string())
 }
 
+/// Where a window was, in CSS px of the page in the window that opened it.
+#[derive(Clone, Serialize)]
+struct PlaceOnPage {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone, Serialize)]
+struct ImageWindowClosed {
+    path: String,
+    place: Option<PlaceOnPage>,
+}
+
+fn place_on_page(app: &AppHandle, image_label: &str) -> Option<PlaceOnPage> {
+    let owner_label = app.state::<AppState>().image_owners.lock().ok()?.get(image_label).cloned()?;
+    let (window, owner) = (app.get_webview_window(image_label)?, app.get_webview_window(&owner_label)?);
+    let (at, size) = (window.inner_position().ok()?, window.inner_size().ok()?);
+    let (page, scale) = (owner.inner_position().ok()?, owner.scale_factor().ok()?);
+    Some(PlaceOnPage {
+        x: f64::from(at.x - page.x) / scale,
+        y: f64::from(at.y - page.y) / scale,
+        width: f64::from(size.width) / scale,
+        height: f64::from(size.height) / scale,
+    })
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn open_image_window(
@@ -3026,7 +3054,12 @@ async fn open_image_window(
 
     let app_for_cleanup = app.clone();
     let label_for_cleanup = label.clone();
+    let place = Mutex::new(None);
     image_window.on_window_event(move |event| {
+        // Once it is destroyed it has no place any more.
+        if matches!(event, WindowEvent::CloseRequested { .. }) {
+            *place.lock().unwrap() = place_on_page(&app_for_cleanup, &label_for_cleanup);
+        }
         if !matches!(event, WindowEvent::Destroyed) {
             return;
         }
@@ -3039,7 +3072,12 @@ async fn open_image_window(
             .remove(&label_for_cleanup);
         // The tile it was opened from answers (boardMotion.imageClosed).
         if let (Some(path), Some(owner)) = (path, owner) {
-            let _ = app_for_cleanup.emit_to(owner.as_str(), "image-window-closed", path);
+            let place = place.lock().unwrap().take();
+            let _ = app_for_cleanup.emit_to(
+                owner.as_str(),
+                "image-window-closed",
+                ImageWindowClosed { path, place },
+            );
         }
     });
 
