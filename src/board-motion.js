@@ -1,7 +1,7 @@
 // Motion on the board (Settings > Animations): frames that draw themselves (favorite,
 // lock), a new set that comes in as one quick wave, tiles that trade places or leave,
-// and small marks where an image can be dragged or zoomed no further. No wave when the
-// slideshow changes the board by itself: that is slideshow-change.js. The feel and the switches are animations.js's. It all runs
+// and small marks where an image can be dragged or zoomed no further. The wave is one of the ways a
+// board can change; board-change.js has the others and the setting. The feel and the switches are animations.js's. It all runs
 // through element.animate(), which the reduced-motion rule in styles.css (always on
 // where Windows' animations are off) leaves alone: the switches decide.
 'use strict';
@@ -257,7 +257,6 @@ const boardMotion = (() => {
   // Run `render`, which puts a new set on the grid, and bring in what it changed from
   // the top left to the bottom right. A tile that stayed (a locked one) stays still.
   function wave(render) {
-    if (!motion.isOn('wave')) return render();
     const before = new Map(cells().map(cell => [cell, pathOf(cell)]));
     render();
     const fresh = cells().filter(cell => pathOf(cell) && before.get(cell) !== pathOf(cell))

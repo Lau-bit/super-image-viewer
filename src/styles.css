@@ -1016,7 +1016,7 @@ body.ui-hidden #folder-panel {
   position: relative;
 }
 
-/* While slideshow-change.js fades a board in over the old one, each tile brings its half of the gaps. */
+/* While board-change.js fades a board in over the old one, each tile brings its half of the gaps. */
 #image-grid.changing .grid-cell {
   box-shadow: 0 0 0 calc(var(--gap) / 2) #000;
 }
@@ -1287,6 +1287,11 @@ body.ui-hidden #settings-panel {
   display: grid;
   gap: 5px;
   margin-top: 5px;
+}
+
+/* The two board changes, one above the other. */
+#setting-slideshow-change {
+  margin-bottom: 5px;
 }
 
 .settings-btn:hover {

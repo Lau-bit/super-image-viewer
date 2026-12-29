@@ -36,8 +36,6 @@ const CROP_LOOKUP_WAIT_MS = 150;
 // Above the cap the remaining tiles simply decode as they are swapped in, which
 // is what every non-slideshow board already does.
 const SLIDESHOW_PRELOAD_MAX_IMAGES = 48;
-const SLIDESHOW_STAGGER_BATCH_SIZE = 6;
-const SLIDESHOW_STAGGER_DELAY_MS = 28;
 const PORTRAIT_AUTO_BIAS_MIN_ASPECT = 1.02;
 const PORTRAIT_FILL_MAX_EXTRA_SCALE = 1.08;
 const PORTRAIT_FACE_SAFE_PAN = 0.78;
@@ -187,7 +185,6 @@ const state = {
   slideshowPreloadTimer: null,
   slideshowPreload: null,
   slideshowPreloadToken: 0,
-  gridRenderToken: 0,
 
   uiHidden:     false,
   settingsOpen: false,
@@ -993,13 +990,12 @@ function restoreEntry(entry, options = {}) {
   // Replaying an older board puts an older country back on screen; the labels must follow it back.
   worldMode.boardId = entry.setId ?? null;
   setDisplayedSet(entry.setId ?? null);
-  if (options.byItself) turnByItself(state.displayedSlots);
-  else renderGrid(state.displayedSlots, options);
+  changeBoard(state.displayedSlots, options);
 }
 
-// The board the slideshow went on to with nobody asking: see slideshow-change.js.
-function turnByItself(slots) {
-  slideshowChange.play(slots, () => renderGrid(slots), clearImageManualZoom);
+// Another board, asked for by hand or (`byItself`) the slideshow's turn: see board-change.js.
+function changeBoard(slots, { byItself } = {}) {
+  boardChange.play(slots, () => renderGrid(slots), clearImageManualZoom, { byItself });
 }
 
 // Point every country-facing label at `setId` and repaint them. One place, because the folder
@@ -1315,7 +1311,6 @@ function applyImageSlot(img, slot, position = null) {
   if (img.getAttribute('data-src') === slot) return;
   clearImageManualZoom(img);
   img.setAttribute('data-src', slot);
-  img.removeAttribute('data-pending-src');
   img.removeAttribute('title');
   const cell = img.closest('.grid-cell');
   setCellAccessibility(cell, slot, position);
@@ -1429,7 +1424,7 @@ function flushImageLoadFailures() {
 // override work for every cell.
 function clearGridCells() {
   claimBoard();
-  slideshowChange.finish();
+  boardChange.finish();
   for (const img of imageGrid.querySelectorAll('img')) deleteImageManualZoom(img);
   imageGrid.textContent = '';
   state.displayedLayout = null;
@@ -1437,15 +1432,13 @@ function clearGridCells() {
   lastManualZoomCell = null;
 }
 
-function renderGrid(slots, options = {}) {
+function renderGrid(slots) {
   // Menu actions capture the image path present when the menu opens. Any grid
   // render can replace that image, so dismiss the menu before changing cells.
   closeGridContextMenu({ restoreFocus: true });
-  slideshowChange.finish();
+  boardChange.finish();
   boardMotion.clear();
   frameFlash.clear();
-  const stagger = !!options.stagger && !prefersReducedMotion();
-  const renderToken = ++state.gridRenderToken;
   const layout = state.displayedLayout && state.displayedLayout.cells.length === slots.length
     ? state.displayedLayout
     : null;
@@ -1454,7 +1447,6 @@ function renderGrid(slots, options = {}) {
   requestAutoCrops(slots);
 
   const existing = [...imageGrid.querySelectorAll('.grid-cell')];
-  const pendingImageUpdates = [];
 
   // Remove excess cells
   for (let i = slots.length; i < existing.length; i++) {
@@ -1503,13 +1495,8 @@ function renderGrid(slots, options = {}) {
         cell.appendChild(img);
       }
       if (img.getAttribute('data-src') !== slot) {
-        if (stagger) {
-          img.setAttribute('data-pending-src', slot);
-          pendingImageUpdates.push({ img, slot, position });
-        }
-        else applyImageSlot(img, slot, position);
+        applyImageSlot(img, slot, position);
       } else {
-        img.removeAttribute('data-pending-src');
         setCellAccessibility(cell, slot, position);
       }
     }
@@ -1519,16 +1506,6 @@ function renderGrid(slots, options = {}) {
   refreshVeils();
   boardMotion.markOpen();
   enrichAccessibleOcr();
-
-  if (!pendingImageUpdates.length) return;
-
-  pendingImageUpdates.forEach((update, index) => {
-    const batch = Math.floor(index / SLIDESHOW_STAGGER_BATCH_SIZE);
-    window.setTimeout(() => {
-      if (renderToken !== state.gridRenderToken) return;
-      applyImageSlot(update.img, update.slot, update.position);
-    }, batch * SLIDESHOW_STAGGER_DELAY_MS);
-  });
 }
 
 const placementShape = BoardLayout.shapeOfCell;
@@ -2013,7 +1990,6 @@ function attachCellInteractions(cell) {
 function openFloatingImage(cell) {
   const img = cell.querySelector('img');
   if (!img || !img.naturalWidth) return;
-  if (img.hasAttribute('data-pending-src')) return;
   const path = img.getAttribute('data-src');
   if (!path) return;
   const rect = cell.getBoundingClientRect();
@@ -2121,7 +2097,7 @@ function preparesNextBoardEarly() {
 
 function startSlideshowPreload() {
   // Decoding a whole board would make this one's fades stutter.
-  if (slideshowChange.isRunning()) {
+  if (boardChange.isRunning()) {
     state.slideshowPreloadTimer = setTimeout(startSlideshowPreload, 500);
     return;
   }
@@ -2188,9 +2164,7 @@ function showPreparedBoard(plan, { byItself } = {}) {
   state.chronoOffset = plan.chronoOffset;
   state.displayedSlots = [...plan.slots];
   state.displayedLayout = plan.layout || null;
-  if (byItself) turnByItself(state.displayedSlots);
-  else if (state.slideshow) renderGrid(state.displayedSlots, { stagger: true });
-  else boardMotion.wave(() => renderGrid(state.displayedSlots));
+  changeBoard(state.displayedSlots, { byItself });
   pushHistory(state.displayedSlots, state.chronoOffset);
   rescheduleSlideshowTick();
   if (!state.slideshow) announce(`New set — ${plan.slots.filter(Boolean).length} images`);
@@ -2234,9 +2208,8 @@ function showDrawnBoard(draw, options) {
   noteBoard(draw.worldId, options.rotate || options.isNew);
   state.displayedSlots = slots;
   state.displayedLayout = layout;
-  if (options.byItself) turnByItself(slots);
-  else if (!state.slideshow && (options.rotate || options.isNew)) boardMotion.wave(() => renderGrid(slots, options));
-  else renderGrid(slots, options);
+  if (options.rotate || options.isNew) changeBoard(slots, options);
+  else renderGrid(slots);
   pushHistory(slots, state.chronoOffset);
   rescheduleSlideshowTick();
   // Slideshow advances silently; an explicit new set is announced.
@@ -2249,7 +2222,7 @@ function showDrawnBoard(draw, options) {
 function navigateBack() {
   if (hist.pos <= 0) return;
   hist.pos--;
-  restoreEntry(hist.stack[hist.pos], { stagger: state.slideshow });
+  restoreEntry(hist.stack[hist.pos]);
   syncNavButtons();
   rescheduleSlideshowTick();
   if (!state.slideshow) announce(`Previous set${navSetSuffix()}`);
@@ -2268,7 +2241,7 @@ function navigateForward({ byItself = false } = {}) {
   if (hist.pos < hist.stack.length - 1) {
     // Re-play a set from history
     hist.pos++;
-    restoreEntry(hist.stack[hist.pos], { stagger: state.slideshow, byItself });
+    restoreEntry(hist.stack[hist.pos], { byItself });
     syncNavButtons();
     if (!state.slideshow) announce(`Next set${navSetSuffix()}`);
   } else {
@@ -2282,7 +2255,7 @@ function navigateForward({ byItself = false } = {}) {
     if (state.displayMode === 'chrono') {
       state.chronoOffset = nextChronoOffset();
     }
-    refresh({ stagger: state.slideshow, rotate: true, byItself });
+    refresh({ rotate: true, byItself });
   }
   rescheduleSlideshowTick();
 }
@@ -2513,7 +2486,6 @@ document.addEventListener('visibilitychange', () => {
 // Folder loading
 // ==============================
 function clearDisplayFolder() {
-  state.gridRenderToken++;
   claimPoolLoad();
   clearSlideshowPreload();
   resetImageFailures();
@@ -6506,13 +6478,6 @@ function applyFocusIndicators() {
   document.body.classList.toggle('no-focus-indicators', !appSettings.focusIndicators);
 }
 
-// Whether the OS asks for reduced motion. CSS handles transitions/animations;
-// this lets the JS side skip the slideshow stagger too (staggered swaps are
-// motion the media query can't reach).
-function prefersReducedMotion() {
-  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
-
 // ==============================
 // Event listeners
 // ==============================
@@ -6608,7 +6573,6 @@ emptyDisplayEl.addEventListener('click', () =>
 
 motion.menu(document.getElementById('animation-menu'), [
   { id: 'favorite', label: 'Favorite frame', title: 'Favoriting an image draws a frame round its tile, instead of a message' },
-  { id: 'wave', label: 'New set wave', title: 'The images of a new set come in as one quick wave. Not in a slideshow' },
   { id: 'recenter', label: 'Recenter flash', title: 'The border of an image flashes when it is recentered, and small corner marks show when it was centered already' },
   { id: 'glide', label: 'Recenter glide', title: 'A recentered image glides back instead of jumping' },
   { id: 'swap', label: 'Swap slide', title: 'Two swapped images slide into each other\'s places' },
@@ -7157,7 +7121,7 @@ document.addEventListener('keydown', e => {
   if ((e.key === 'f' || e.key === 'F') && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
     const focusedCell = focused && focused.closest ? focused.closest('.grid-cell') : null;
     const cell = hoveredCell || focusedCell;
-    if (slideshowChange.interrupt(cell)) return;
+    if (boardChange.interrupt(cell)) return;
     const img = cell && !cell.classList.contains('empty-slot') ? cell.querySelector('img') : null;
     const path = img && img.getAttribute('data-src');
     if (path) {
@@ -7291,6 +7255,13 @@ function agentName(cell, path) {
   const ocr = ocrTextCache.get(path);
   const name = accessibleImageName(cell, path);
   return ocr ? name.replace(`“${ocr}”`, () => `“${screenRedact.cutOut(ocr)}”`) : name;
+}
+
+// A board an agent asks for is on screen when it hears of it, not halfway through a fade.
+async function turnAtOnce(turn) {
+  turn();
+  await pendingBoard;
+  boardChange.finish();
 }
 
 window.SIV = {
@@ -7438,9 +7409,9 @@ window.SIV = {
   },
 
   // --- browsing (mirror the human actions) ---
-  async newSet() { refresh({ rotate: true }); return this.getShown(); },
-  async next()   { navigateForward(); return this.getShown(); },
-  async prev()   { navigateBack(); return this.getShown(); },
+  async newSet() { await turnAtOnce(() => refresh({ rotate: true })); return this.getShown(); },
+  async next()   { await turnAtOnce(navigateForward); return this.getShown(); },
+  async prev()   { await turnAtOnce(navigateBack); return this.getShown(); },
   async shuffle() { shuffleCurrent(); return this.getShown(); },
 
   // --- browse mode ---
