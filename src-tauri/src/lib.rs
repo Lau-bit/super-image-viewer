@@ -380,7 +380,6 @@ impl Default for Settings {
 
 #[derive(Default)]
 struct AppState {
-    window_counter: AtomicUsize,
     /// Second launches waiting to become windows, and what decides when building one is safe
     /// (`request_viewer_window`).
     pending_windows: AtomicUsize,
@@ -668,6 +667,36 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Replace a file in one step: write beside it, then rename over it. A plain `fs::write`
 /// empties the file first, and a reader in that gap sees a broken one. The categorizer's label
 /// file is 45 MB and its readers treat a broken file as an empty library.
+enum ReadError {
+    /// It is there, but cannot be read right now.
+    File(String),
+    /// It was read, but makes no sense.
+    Content(String),
+}
+
+impl From<ReadError> for String {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::File(reason) | ReadError::Content(reason) => reason,
+        }
+    }
+}
+
+/// `None` = there is no such file. One that cannot be read is an error and never an empty one: the next write
+/// would replace everything in it.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, ReadError> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ReadError::File(format!("{name} cannot be read: {error}"))),
+    };
+    // Some editors put a byte order mark in front.
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map(Some)
+        .map_err(|error| ReadError::Content(format!("{name} has a mistake in it: {error}")))
+}
+
 fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -781,7 +810,7 @@ fn diff_labels(
 /// `None` = nothing new, or too soon after the last read: while the categorizer is analyzing it
 /// saves this 45 MB file every few seconds.
 fn refresh_categorized_labels_blocking(
-    app: AppHandle,
+    app: &AppHandle,
     window_label: String,
     root: String,
     everything: bool,
@@ -807,7 +836,7 @@ fn refresh_categorized_labels_blocking(
 
     let store = media_labels::load(&root_path)?;
     let sidecar = read_library(&root_path, &store)?;
-    let known: Vec<(String, String, u64)> = load_categorized_hashes(&app, &root)
+    let known: Vec<(String, String, u64)> = load_categorized_hashes(app, &root)
         .into_iter()
         .map(|(path, entry)| (path, entry.hash, entry.modified))
         .collect();
@@ -1144,11 +1173,18 @@ fn geo_excluded_path(root: &str) -> PathBuf {
     PathBuf::from(root).join(CATEGORIZER_GEO_EXCLUDED_FILE_NAME)
 }
 
-fn load_geo_excluded(root: &str) -> GeoExcludedFile {
-    fs::read_to_string(geo_excluded_path(root))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<GeoExcludedFile>(&raw).ok())
-        .unwrap_or_default()
+fn load_geo_excluded(root: &str) -> Result<GeoExcludedFile, String> {
+    Ok(read_json(&geo_excluded_path(root))?.unwrap_or_default())
+}
+
+/// For showing only. Without the file nothing is known to be excluded.
+fn geo_exclusions(root: &str) -> BTreeMap<String, GeoExclusion> {
+    load_geo_excluded(root)
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            GeoExcludedFile::default()
+        })
+        .excluded
 }
 
 /// Marks images as never-again members of a geo set.
@@ -1162,10 +1198,10 @@ fn load_geo_excluded(root: &str) -> GeoExcludedFile {
 #[tauri::command]
 fn exclude_from_geo_sets(app: AppHandle, root: String, paths: Vec<String>) -> Result<usize, String> {
     if paths.is_empty() {
-        return Ok(load_geo_excluded(&root).excluded.len());
+        return Ok(load_geo_excluded(&root)?.excluded.len());
     }
     let hashes = load_categorized_hashes(&app, &root);
-    let mut file = load_geo_excluded(&root);
+    let mut file = load_geo_excluded(&root)?;
     file.version = 1;
     file.note = CATEGORIZER_GEO_EXCLUDED_NOTE.to_string();
 
@@ -1217,18 +1253,21 @@ fn exclude_from_geo_sets(app: AppHandle, root: String, paths: Vec<String>) -> Re
 /// Excluded images as paths, so the UI can show the action as already done rather than offering it
 /// again on something already vetoed. Hashes with no file under this root are simply omitted.
 #[tauri::command]
-fn get_geo_excluded_paths(app: AppHandle, root: String) -> Vec<String> {
-    let excluded = load_geo_excluded(&root).excluded;
-    if excluded.is_empty() {
-        return Vec::new();
-    }
-    let hashes = load_categorized_hashes(&app, &root);
-    hashes
-        .into_iter()
-        .filter(|(_, entry)| excluded.contains_key(&entry.hash))
-        .map(|(path, _)| path)
-        .collect()
+async fn get_geo_excluded_paths(root: String) -> Result<Vec<String>, String> {
+    off_the_main_thread(move |app| {
+        let excluded = geo_exclusions(&root);
+        if excluded.is_empty() {
+            return Vec::new();
+        }
+        load_categorized_hashes(app, &root)
+            .into_iter()
+            .filter(|(_, entry)| excluded.contains_key(&entry.hash))
+            .map(|(path, _)| path)
+            .collect()
+    })
+    .await
 }
+
 // ---------------------------------------------------------------------------------------------
 // Favorites
 // ---------------------------------------------------------------------------------------------
@@ -1355,13 +1394,8 @@ fn normalize_favorites(mut file: FavoritesFile) -> FavoritesFile {
     file
 }
 
-fn load_favorites_file(app: &AppHandle) -> FavoritesFile {
-    favorites_path(app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|raw| serde_json::from_str::<FavoritesFile>(&raw).ok())
-        .map(normalize_favorites)
-        .unwrap_or_default()
+fn load_favorites_file(app: &AppHandle) -> Result<FavoritesFile, String> {
+    Ok(read_json(&favorites_path(app)?)?.map(normalize_favorites).unwrap_or_default())
 }
 
 fn save_favorites_file(app: &AppHandle, file: &mut FavoritesFile) -> Result<(), String> {
@@ -1414,8 +1448,8 @@ fn favorite_index(file: &FavoritesFile, path: &str) -> Option<usize> {
 }
 
 #[tauri::command]
-fn load_favorites(app: AppHandle) -> FavoritesView {
-    favorites_view(load_favorites_file(&app))
+fn load_favorites(app: AppHandle) -> Result<FavoritesView, String> {
+    load_favorites_file(&app).map(favorites_view)
 }
 
 /// The one-click action. Un-favoriting drops the whole entry, list memberships included: a list is
@@ -1431,7 +1465,7 @@ fn set_favorite(
     if path.trim().is_empty() {
         return Err("No image path given".to_string());
     }
-    let mut file = load_favorites_file(&app);
+    let mut file = load_favorites_file(&app)?;
     match (favorite, favorite_index(&file, &path)) {
         (true, None) => file.images.push(FavoriteEntry {
             path,
@@ -1461,7 +1495,7 @@ fn set_favorite_list(
     if path.trim().is_empty() {
         return Err("No image path given".to_string());
     }
-    let mut file = load_favorites_file(&app);
+    let mut file = load_favorites_file(&app)?;
     let Some(canonical) = file
         .lists
         .iter()
@@ -1516,7 +1550,7 @@ fn create_favorite_list(
             "Keep the name under {FAVORITE_LIST_MAX_CHARS} characters"
         ));
     }
-    let mut file = load_favorites_file(&app);
+    let mut file = load_favorites_file(&app)?;
     if file.lists.iter().any(|held| favorite_name_eq(held, &name)) {
         return Err(format!("There is already a list called {name}"));
     }
@@ -1543,7 +1577,7 @@ fn rename_favorite_list(
             "Keep the name under {FAVORITE_LIST_MAX_CHARS} characters"
         ));
     }
-    let mut file = load_favorites_file(&app);
+    let mut file = load_favorites_file(&app)?;
     let Some(index) = file
         .lists
         .iter()
@@ -1581,7 +1615,7 @@ fn delete_favorite_list(
     window: WebviewWindow,
     name: String,
 ) -> Result<FavoritesView, String> {
-    let mut file = load_favorites_file(&app);
+    let mut file = load_favorites_file(&app)?;
     let Some(index) = file
         .lists
         .iter()
@@ -1617,7 +1651,7 @@ async fn list_favorite_images(
     app: AppHandle,
     list: Option<String>,
 ) -> Result<Vec<ImageInfo>, String> {
-    let file = load_favorites_file(&app);
+    let file = load_favorites_file(&app)?;
     let wanted = list
         .as_deref()
         .map(str::trim)
@@ -1678,8 +1712,12 @@ async fn list_favorite_images(
 /// an error, and the caller tells the user to rescan. Sets that resolve to no files at all are
 /// dropped: an empty set is not something the UI can usefully offer.
 #[tauri::command]
-fn get_categorized_sets(app: AppHandle, root: String) -> Vec<CategorizedSetView> {
-    let path = PathBuf::from(&root).join(CATEGORIZER_GEO_SETS_FILE_NAME);
+async fn get_categorized_sets(root: String) -> Result<Vec<CategorizedSetView>, String> {
+    off_the_main_thread(move |app| get_categorized_sets_blocking(app, &root)).await
+}
+
+fn get_categorized_sets_blocking(app: &AppHandle, root: &str) -> Vec<CategorizedSetView> {
+    let path = PathBuf::from(root).join(CATEGORIZER_GEO_SETS_FILE_NAME);
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
@@ -1688,7 +1726,7 @@ fn get_categorized_sets(app: AppHandle, root: String) -> Vec<CategorizedSetView>
     };
 
     // The cache is path -> hash; sets are keyed by hash, so invert it once for the whole batch.
-    let hashes = load_categorized_hashes(&app, &root);
+    let hashes = load_categorized_hashes(app, root);
     let mut by_hash: HashMap<&str, &str> = HashMap::with_capacity(hashes.len());
     for (image_path, entry) in &hashes {
         by_hash.insert(entry.hash.as_str(), image_path.as_str());
@@ -1696,7 +1734,7 @@ fn get_categorized_sets(app: AppHandle, root: String) -> Vec<CategorizedSetView>
 
     // Hand-excluded members are dropped on read too, not only when the categorizer rebuilds — so a
     // "remove from geo sets" takes effect immediately instead of waiting on the next rebuild.
-    let excluded = load_geo_excluded(&root).excluded;
+    let excluded = geo_exclusions(root);
 
     let mut out = Vec::new();
     for set in file.sets {
@@ -1775,7 +1813,10 @@ fn collect_categorized_candidates(
 
         if is_dir {
             if depth < CATEGORIZER_MAX_SCAN_DEPTH {
-                collect_categorized_candidates(&path, depth + 1, candidates)?;
+                // One folder that cannot be opened must not cost the whole library.
+                if let Err(error) = collect_categorized_candidates(&path, depth + 1, candidates) {
+                    eprintln!("{error}");
+                }
             }
             continue;
         }
@@ -2094,10 +2135,24 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 fn load_settings_inner(app: &AppHandle) -> Settings {
     settings_path(app)
         .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|data| serde_json::from_str::<Settings>(&data).ok())
+        .and_then(|path| read_json::<Settings>(&path).ok().flatten())
         .map(normalize_settings)
         .unwrap_or_default()
+}
+
+/// For writing them back changed. A file that makes no sense is kept beside the new one, and one that cannot be
+/// read right now is left alone.
+fn settings_for_change(app: &AppHandle) -> Result<Settings, String> {
+    let path = settings_path(app)?;
+    match read_json::<Settings>(&path) {
+        Ok(found) => Ok(found.map(normalize_settings).unwrap_or_default()),
+        Err(ReadError::Content(reason)) => {
+            fs::copy(&path, path.with_file_name("settings.json.bad"))
+                .map_err(|error| format!("{reason}. Keeping a copy failed too: {error}"))?;
+            Ok(Settings::default())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn normalize_settings(mut settings: Settings) -> Settings {
@@ -2171,7 +2226,28 @@ fn set_window_bounds(window: &WebviewWindow, state: &WindowState) -> Result<(), 
             x: restored_x,
             y: f64::from(state.y),
         }))
-        .map_err(|error| format!("Failed to restore final window position: {error}"))
+        .map_err(|error| format!("Failed to restore final window position: {error}"))?;
+    bring_into_view(window);
+    Ok(())
+}
+
+/// The saved place may be on a monitor that is off or unplugged now, and the window has no system title bar to
+/// get it back by. What is saved stays as it is.
+fn bring_into_view(window: &WebviewWindow) {
+    let (Ok(position), Ok(size), Ok(monitors)) =
+        (window.outer_position(), window.outer_size(), window.available_monitors())
+    else {
+        return;
+    };
+    let x = position.x + size.width as i32 / 2;
+    let y = position.y + size.height as i32 / 2;
+    let is_seen = monitors.iter().any(|monitor| {
+        let (at, size) = (monitor.position(), monitor.size());
+        (at.x..at.x + size.width as i32).contains(&x) && (at.y..at.y + size.height as i32).contains(&y)
+    });
+    if !monitors.is_empty() && !is_seen {
+        let _ = window.center();
+    }
 }
 
 fn secondary_window_count(app: &AppHandle) -> usize {
@@ -2230,6 +2306,16 @@ fn register_owner_cascade_close(app: &AppHandle, owner_label: &str) {
 /// thread races a non-atomic Rc in tao and can kill the app (video-player-tauri, 2026-12-08).
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
+async fn off_the_main_thread<T: Send + 'static>(
+    work: impl FnOnce(&AppHandle) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        APP.get().map(work).ok_or_else(|| "The app is still starting.".to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// A second launch asks for a window. Queue only: this runs inside a window procedure with the
 /// launching process blocked on us, and building a webview there nests a message pump that
 /// takes in the next launch. Three quick launches froze the app for good (2026-12-22). The
@@ -2276,9 +2362,11 @@ fn drain_window_requests(app: &AppHandle) {
 }
 
 fn create_viewer_window(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let window_id = state.window_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let label = format!("viewer-{window_id}");
+    // The first free one: a second window that was closed and opened again is the second window again.
+    let label = (1..)
+        .map(|number| format!("viewer-{number}"))
+        .find(|label| app.get_webview_window(label).is_none())
+        .ok_or("No free window label.")?;
     let stagger_index = secondary_window_count(app);
     let settings = load_settings_inner(app);
 
@@ -2467,19 +2555,15 @@ async fn scan_categorized_root(
 
 /// Labels changed on disk since this window's last scan or refresh. `everything` answers with
 /// every label instead, for a window that did not take in the last answer.
+///
+/// Asked every few seconds by every window, so it takes no handle of the app or the window: see `APP`.
 #[tauri::command]
 async fn refresh_categorized_labels(
-    app: AppHandle,
-    window: WebviewWindow,
+    window_label: String,
     root: String,
     everything: bool,
 ) -> Result<Option<CategorizedLabelChanges>, String> {
-    let window_label = window.label().to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_categorized_labels_blocking(app, window_label, root, everything)
-    })
-    .await
-    .map_err(|error| format!("Label refresh failed: {error}"))?
+    off_the_main_thread(move |app| refresh_categorized_labels_blocking(app, window_label, root, everything)).await?
 }
 
 #[tauri::command]
@@ -2512,95 +2596,65 @@ fn load_settings(app: AppHandle) -> Settings {
     load_settings_inner(&app)
 }
 
+/// `changes` holds only what the calling window changed. Every window has read the settings once, at its start, so
+/// anything more would put old values over what another window has set since.
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
-    let mut current = load_settings_inner(&app);
-    current.folder = settings.folder;
-    current.first_display_folder_enabled = settings.first_display_folder_enabled;
-    current.first_display_folder = settings.first_display_folder;
-    current.secondary_display_folder_enabled = settings.secondary_display_folder_enabled;
-    current.secondary_display_folder = settings.secondary_display_folder;
-    current.browse_mode = match settings.browse_mode.as_str() {
-        "multi" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites" => settings.browse_mode,
-        _ => "multi".to_string(),
+fn save_settings(app: AppHandle, settings: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let changed = change_settings(&settings_for_change(&app)?, settings)?;
+    save_settings_inner(&app, &changed)
+}
+
+fn change_settings(
+    current: &Settings,
+    changes: serde_json::Map<String, serde_json::Value>,
+) -> Result<Settings, String> {
+    let failed = |error: serde_json::Error| format!("Failed to take in the settings: {error}");
+    let mut fields = serde_json::to_value(current).map_err(failed)?;
+    for (name, value) in changes {
+        // The saved window positions have commands of their own.
+        if !matches!(name.as_str(), "window" | "firstWindow" | "secondaryWindow") {
+            fields[name] = value;
+        }
+    }
+    let mut settings: Settings = serde_json::from_value(fields).map_err(failed)?;
+
+    let is_mode = |mode: &str| {
+        matches!(mode, "multi" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites")
     };
-    current.multi_folders = settings.multi_folders;
-    current.multi_folder_filter = settings.multi_folder_filter;
-    current.categorized_root = settings.categorized_root;
-    current.categorized_category_filter = settings.categorized_category_filter;
-    current.categorized_set_mode = match settings.categorized_set_mode.as_deref() {
-        Some("any") | Some("country") => settings.categorized_set_mode,
-        _ => None,
-    };
-    current.categorized_set_country = settings.categorized_set_country;
-    // The struct field alone is not enough — `save_settings` copies field by field, so an
-    // un-copied one is parsed, dropped, and looks exactly like a stale binary.
-    current.favorites_list = settings
+    if !is_mode(&settings.browse_mode) {
+        settings.browse_mode = "multi".to_string();
+    }
+    if !is_mode(&settings.startup_browse_mode) {
+        settings.startup_browse_mode = "multi".to_string();
+    }
+    if settings.auto_slideshow_source == "multi" || !is_mode(&settings.auto_slideshow_source) {
+        settings.auto_slideshow_source = "folders".to_string();
+    }
+    settings.categorized_set_mode =
+        settings.categorized_set_mode.filter(|mode| matches!(mode.as_str(), "any" | "country"));
+    settings.favorites_list = settings
         .favorites_list
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty());
-    current.worlds_ticked = settings.worlds_ticked;
-    current.worlds_every = settings.worlds_every.clamp(2, 8);
-    current.world_id = settings.world_id.filter(|id| !id.is_empty());
-    current.mix_geo_ratio = settings.mix_geo_ratio.min(100);
-    current.alt_geo_ratio = settings.alt_geo_ratio.min(100);
-    current.merge_cells_enabled = settings.merge_cells_enabled;
-    current.merge_cells_ratio = settings.merge_cells_ratio.min(100);
-    current.tall_portraits = settings.tall_portraits;
-    current.tall_cells = settings.tall_cells;
-    current.wide_cells = settings.wide_cells.min(4);
-    current.startup_browse_mode = match settings.startup_browse_mode.as_str() {
-        "multi" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites" => {
-            settings.startup_browse_mode
-        }
-        _ => "multi".to_string(),
-    };
-    current.startup_folder = settings.startup_folder;
-    current.startup_multi_folders = settings.startup_multi_folders;
-    current.startup_multi_folder_filter = settings.startup_multi_folder_filter;
-    current.startup_categorized_root = settings.startup_categorized_root;
-    current.startup_categorized_category_filter = settings.startup_categorized_category_filter;
-    current.image_count = settings.image_count.clamp(4, 99);
-    current.empty_count = settings
-        .empty_count
-        .min(current.image_count.saturating_sub(1));
-    current.display_mode = settings.display_mode;
-    current.slideshow_duration = settings.slideshow_duration.max(1000);
-    current.zoom_fill_enabled = settings.zoom_fill_enabled;
-    current.zoom_fill_level = settings.zoom_fill_level.clamp(1, 3);
-    current.zoom_fill_amount = settings.zoom_fill_amount.map(|amount| amount.min(100));
-    current.zoom_fill_version = settings.zoom_fill_version.max(2);
-    current.zoom_fill_bias_direction = match settings.zoom_fill_bias_direction.as_str() {
-        "L" | "R" | "U" | "D" => settings.zoom_fill_bias_direction,
-        _ => String::new(),
-    };
-    current.zoom_fill_bias_amount = if current.zoom_fill_bias_direction.is_empty() {
-        0
-    } else {
-        settings.zoom_fill_bias_amount
-    };
-    current.square_app_corners = settings.square_app_corners;
-    current.auto_open_slideshow = false;
-    current.first_auto_open_slideshow = settings.first_auto_open_slideshow;
-    current.secondary_auto_open_slideshow = settings.secondary_auto_open_slideshow;
-    current.auto_slideshow_source = match settings.auto_slideshow_source.as_str() {
-        "folders" | "categorized" | "geo" | "mix" | "alt" | "worlds" | "favorites" => {
-            settings.auto_slideshow_source
-        }
-        _ => "folders".to_string(),
-    };
-    current.auto_hide_ui_on_startup = settings.auto_hide_ui_on_startup;
-    current.instant_filter_categorized = settings.instant_filter_categorized;
-    current.auto_crop_ui = settings.auto_crop_ui;
-    current.auto_crop_prefer_ready = settings.auto_crop_prefer_ready;
-    current.auto_crop_model = settings.auto_crop_model.trim().to_string();
-    // None = this window has not changed it.
-    if settings.startup_view.is_some() {
-        current.startup_view = settings.startup_view;
+    settings.world_id = settings.world_id.filter(|id| !id.is_empty());
+    settings.worlds_every = settings.worlds_every.clamp(2, 8);
+    settings.mix_geo_ratio = settings.mix_geo_ratio.min(100);
+    settings.alt_geo_ratio = settings.alt_geo_ratio.min(100);
+    settings.merge_cells_ratio = settings.merge_cells_ratio.min(100);
+    settings.wide_cells = settings.wide_cells.min(4);
+    settings.image_count = settings.image_count.clamp(4, 99);
+    settings.empty_count = settings.empty_count.min(settings.image_count.saturating_sub(1));
+    settings.slideshow_duration = settings.slideshow_duration.max(1000);
+    settings.zoom_fill_level = settings.zoom_fill_level.clamp(1, 3);
+    settings.zoom_fill_amount = settings.zoom_fill_amount.map(|amount| amount.min(100));
+    settings.zoom_fill_version = settings.zoom_fill_version.max(2);
+    if !matches!(settings.zoom_fill_bias_direction.as_str(), "L" | "R" | "U" | "D") {
+        settings.zoom_fill_bias_direction = String::new();
+        settings.zoom_fill_bias_amount = 0;
     }
-    current.types_ticked = settings.types_ticked;
-    current.types_known = settings.types_known;
-    save_settings_inner(&app, &current)
+    settings.auto_open_slideshow = false;
+    settings.auto_crop_model = settings.auto_crop_model.trim().to_string();
+    Ok(settings)
 }
 
 // Returns the geometry it wrote so the caller can name it back to the user. A
@@ -2616,7 +2670,7 @@ fn save_window_position_preset(
     preset: String,
 ) -> Result<WindowState, String> {
     let state = current_logical_window_state(&window)?;
-    let mut settings = load_settings_inner(&app);
+    let mut settings = settings_for_change(&app)?;
 
     match preset.as_str() {
         "first" => settings.first_window = Some(state),
@@ -2631,7 +2685,7 @@ fn save_window_position_preset(
 
 #[tauri::command]
 fn reset_window_position_preset(app: AppHandle, preset: String) -> Result<(), String> {
-    let mut settings = load_settings_inner(&app);
+    let mut settings = settings_for_change(&app)?;
 
     match preset.as_str() {
         "first" => settings.first_window = None,
@@ -3146,9 +3200,13 @@ async fn open_image_window(
     // Windows still squares this window off by itself the moment it is snapped or maximized. Both
     // behaviours, natively, with no snap tracking of our own.
     let _ = set_square_window_corners(&image_window, false);
-    // Set size first, then position last: on Windows a resize can nudge the
-    // window across DPI boundaries, so the final `set_position` pins the
-    // clamped placement. Physical units avoid any logical round-trip drift.
+    // On its monitor first: the window is made on the primary one, and moving to a monitor with another scale
+    // resizes it. Then the size, then the position again: a resize can nudge the window across DPI boundaries,
+    // so the final `set_position` pins the clamped placement. Physical units avoid any logical round-trip drift.
+    let _ = image_window.set_position(Position::Physical(PhysicalPosition {
+        x: target_x_phys,
+        y: target_y_phys,
+    }));
     let _ = image_window.set_size(Size::Physical(PhysicalSize {
         width: width_phys as u32,
         height: height_phys as u32,
@@ -3384,5 +3442,40 @@ mod settings_tests {
             let read = serde_json::from_value::<Settings>(older).unwrap_or_else(|error| panic!("without {missing}: {error}"));
             assert!(read.types_ticked, "without {missing}");
         }
+    }
+
+    fn changes(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_save_changes_what_it_names_and_nothing_else() {
+        let place = WindowState { x: 1, y: 2, width: 3, height: 4 };
+        let current = Settings { auto_crop_ui: false, first_window: Some(place), ..Settings::default() };
+        let saved = change_settings(
+            &current,
+            changes(serde_json::json!({
+                "focusIndicators": false, "imageCount": 500, "worldId": null, "firstWindow": null, "browseMode": "none",
+            })),
+        )
+        .unwrap();
+        assert!(!saved.focus_indicators);
+        assert!(!saved.auto_crop_ui);
+        assert_eq!(saved.image_count, 99);
+        assert_eq!(saved.browse_mode, "multi");
+        assert_eq!(saved.first_window.unwrap().height, 4);
+    }
+
+    #[test]
+    fn a_file_with_a_mistake_in_it_is_not_an_empty_one() {
+        let path = std::env::temp_dir().join(format!("siv-read-{}.json", std::process::id()));
+        let read = |text: &str| {
+            fs::write(&path, text).unwrap();
+            read_json::<FavoritesFile>(&path)
+        };
+        assert!(matches!(read(r#"{"images":[{"path":"a.png"},]}"#), Err(ReadError::Content(_))));
+        assert_eq!(read("\u{feff}{\"images\":[{\"path\":\"a.png\"}]}").ok().flatten().unwrap().images.len(), 1);
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(read_json::<FavoritesFile>(&path), Ok(None)));
     }
 }

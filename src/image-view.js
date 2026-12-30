@@ -64,11 +64,23 @@ function zoomAt(clientX, clientY, factor) {
 // Zooming in and back out leaves a rounding error, which is no zoom.
 const isZoomed = () => Math.abs(scale - 1) > 0.002 || Math.abs(panX) > 0.5 || Math.abs(panY) > 0.5;
 
+// The same part of the picture stays in view when the window gets another size.
+let [viewWidth, viewHeight] = [window.innerWidth, window.innerHeight];
+window.addEventListener('resize', () => {
+  if (!window.innerWidth || !window.innerHeight) return;
+  if (viewWidth && viewHeight) {
+    panX *= window.innerWidth / viewWidth;
+    panY *= window.innerHeight / viewHeight;
+  }
+  [viewWidth, viewHeight] = [window.innerWidth, window.innerHeight];
+  applyTransform();
+});
+
 function showError(message) {
   document.body.classList.add('load-error');
   document.body.dataset.error = message;
   img.removeAttribute('src');
-  img.alt = message;
+  statusEl.textContent = message;    // for a screen reader; the page shows it too
 }
 
 async function init() {
@@ -82,6 +94,7 @@ async function init() {
     // the asset: protocol is a different origin from the page itself.
     img.crossOrigin = 'anonymous';
     img.addEventListener('load', () => window.viewerAPI.viewLogShow(), { once: true });
+    img.addEventListener('error', () => showError('Failed to load image.'), { once: true });
     if (await window.viewerAPI.getAssignedImageVeil().catch(() => true)) document.body.classList.add('is-veiled');
     img.src = window.viewerAPI.getFileUrl(currentPath);
     await initFavorites();
@@ -341,8 +354,11 @@ document.addEventListener('pointermove', (e) => {
 img.addEventListener('pointerup', endPan);
 img.addEventListener('pointercancel', endPan);
 
-img.addEventListener('wheel', (e) => {
+// On the document: a picture zoomed out leaves most of the window empty.
+document.addEventListener('wheel', (e) => {
+  if (isInteractiveTarget(e.target)) return;
   e.preventDefault();
+  if (!e.deltaY) return;             // sideways
   zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.1 : 1 / 1.1);
   if (e.deltaY < 0 && !zoomLogged) {
     zoomLogged = true;
@@ -384,15 +400,16 @@ document.addEventListener('mousemove', (e) => {
     closeZone.classList.remove('keep-visible');
   }
 });
-img.addEventListener('dblclick', closeWindow);
+document.addEventListener('dblclick', (e) => {
+  if (!isInteractiveTarget(e.target)) closeWindow();
+});
 document.addEventListener('pointerdown', startWindowDrag);
 
 // Suppress the native webview menu (removes "More tools" / "Inspect"); the
-// image gets a custom menu instead, other areas just get nothing.
-document.addEventListener('contextmenu', (e) => e.preventDefault());
-
-img.addEventListener('contextmenu', (e) => {
+// window gets a custom menu instead, its controls and that menu just get nothing.
+document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
+  if (isInteractiveTarget(e.target)) return;
   // Before opening: openContextMenu clamps by the menu's size, which the list rows change.
   renderFavoriteMenu();
   openContextMenu(e.clientX, e.clientY);

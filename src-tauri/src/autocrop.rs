@@ -181,6 +181,8 @@ struct Queue {
     until: Option<Instant>,
     /// How often this run has asked the model.
     asked: usize,
+    /// The user ended this run: nothing goes back into `library`.
+    stopped: bool,
     in_flight: HashSet<String>,
     /// Unreadable, or an answer that made no sense. Not asked again until the next launch.
     failed: HashSet<String>,
@@ -354,6 +356,14 @@ impl Engine {
             let room = queue.until.is_none() || queue.library_active < SITTING_WORKERS;
             if !resting && room {
                 if let Some(path) = queue.library.pop_front() {
+                    if queue.failed.contains(&path) {
+                        queue.status.done += 1;
+                        queue.status.failed += 1;
+                        if self.end_if_done(&mut queue) {
+                            let _ = app.emit("autocrop-status", queue.status.clone());
+                        }
+                        continue;
+                    }
                     queue.library_active += 1;
                     queue.in_flight.insert(path.clone());
                     return (path, false);
@@ -377,10 +387,15 @@ impl Engine {
         if let Some(known) = lock(&self.cache).known.get(&key) {
             return Ok(known.clone());
         }
-        let model = self.gate(app).map_err(Fail::Server)?;
-        let image = image::ImageReader::open(path)
+        let reader = image::ImageReader::open(path)
             .and_then(|reader| reader.with_guessed_format())
-            .map_err(|error| Fail::Image(error.to_string()))?
+            .map_err(|error| Fail::Image(error.to_string()))?;
+        // Before the model is loaded for it.
+        if !reader.format().is_some_and(|format| format.reading_enabled()) {
+            return Err(Fail::Image("a format that cannot be examined".into()));
+        }
+        let model = self.gate(app).map_err(Fail::Server)?;
+        let image = reader
             .decode()
             .map_err(|error| Fail::Image(error.to_string()))?
             .into_rgb8();
@@ -586,7 +601,7 @@ impl Engine {
                 queue.status.note = Some(note);
                 // What is on screen can stay as it is. The next board asks again.
                 queue.urgent.clear();
-                if !urgent && queue.status.running {
+                if !urgent && queue.status.running && !queue.stopped {
                     queue.library.push_front(path);
                     queue.library_retry_at = Some(Instant::now() + RETRY_AFTER);
                 }
@@ -753,6 +768,7 @@ pub async fn autocrop_precut(app: AppHandle, paths: Vec<String>, minutes: Option
     }
     queue.until = minutes.map(|minutes| Instant::now() + Duration::from_secs(u64::from(minutes) * 60));
     queue.asked = 0;
+    queue.stopped = false;
     queue.status = Status { running: !paths.is_empty(), total: paths.len(), ..Status::default() };
     queue.library = paths.into();
     queue.library_retry_at = None;
@@ -768,6 +784,7 @@ pub fn autocrop_stop(app: AppHandle) -> Result<Status, String> {
     let engine = engine(&app)?;
     let mut queue = lock(&engine.queue);
     queue.library.clear();
+    queue.stopped = true;
     // A sitting the user stops has been had: it must not start again at the next look.
     if queue.library_active == 0 {
         engine.end_if_done(&mut queue);

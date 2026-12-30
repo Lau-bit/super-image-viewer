@@ -11,11 +11,11 @@ if (!invoke || !listen || !dialog || !convertFileSrc) {
   console.error('Tauri API is not available.');
 }
 
+const thisLabel = () => tauri.webviewWindow.getCurrentWebviewWindow().label;
+
 // For what is sent to this window only: a plain listen hears what was sent to the others too.
-const listenHere = (name, callback) => {
-  const { label } = tauri.webviewWindow.getCurrentWebviewWindow();
-  return listen(name, event => callback(event.payload), { target: { kind: 'WebviewWindow', label } });
-};
+const listenHere = (name, callback) =>
+  listen(name, event => callback(event.payload), { target: { kind: 'WebviewWindow', label: thisLabel() } });
 
 window.viewerAPI = {
   selectFolder: async () => {
@@ -31,7 +31,7 @@ window.viewerAPI = {
   scanCategorizedRoot: (root, scanId) => invoke('scan_categorized_root', { root, scanId }),
   // Labels changed on disk since this window's last scan or refresh; null when there is nothing new.
   refreshCategorizedLabels: (root, everything = false) =>
-    invoke('refresh_categorized_labels', { root, everything }),
+    invoke('refresh_categorized_labels', { root, everything, windowLabel: thisLabel() }),
   getCategorizedOcr: (root, paths) => invoke('get_categorized_ocr', { root, paths }),
   // Curated sets written beside the library by image-categorizer's geo layer, with member hashes
   // already resolved to paths.

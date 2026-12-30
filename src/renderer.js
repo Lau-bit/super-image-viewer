@@ -273,8 +273,8 @@ let undoChain = Promise.resolve();
 
 // Blocks persistSettings() during the startup load
 let startupDone = false;
-// The list of types arrived while nothing is saved yet, so it is saved when startup is over.
-let typesUnsaved = false;
+// Something that must not be lost changed while nothing is saved yet, so it is saved when startup is over.
+let unsavedAtStartup = false;
 let windowLabel = 'main';
 let startupWatchdogTimer = null;
 let categorizedScanSequence = 0;
@@ -1151,7 +1151,8 @@ async function loadAutoSlideshowCategorizedSource(mode) {
   renderCategorizedRootRow();
   renderFolderPanelSections();
   await enterCategorizedMode(root, { eager: mode === 'categorized', targetMode: mode });
-  if (state.browseMode !== mode) {
+  // It failed. Not when the user has gone elsewhere meanwhile.
+  if (state.browseMode !== mode && state.viewedBrowseMode === mode) {
     loadImagePool([], root ? baseName(root) : 'No categorized root', mode);
   }
 }
@@ -1219,27 +1220,36 @@ function isLocked(path) {
   return !!path && state.lockedImages.has(path);
 }
 
-function loadLockedImages() {
+function storedLockedImages() {
+  const locks = new Map();
   try {
     const raw = JSON.parse(localStorage.getItem(LOCKED_IMAGES_STORAGE_KEY) || '[]');
-    state.lockedImages = new Map();
     if (Array.isArray(raw)) {
       for (const entry of raw) {
         if (entry && typeof entry.path === 'string') {
           const index = Number.isInteger(entry.index) ? entry.index : null;
-          state.lockedImages.set(entry.path, { path: entry.path, index });
+          locks.set(entry.path, { path: entry.path, index });
         }
       }
     }
-  } catch {
-    state.lockedImages = new Map();
-  }
+  } catch { /* none, then */ }
+  return locks;
 }
 
-function persistLockedImages() {
+function loadLockedImages() {
+  state.lockedImages = storedLockedImages();
+}
+
+// Writes the locks of `paths` only: another window may have locked others since this one started.
+function persistLockedImages(...paths) {
+  const locks = storedLockedImages();
+  for (const path of paths) {
+    const lock = state.lockedImages.get(path);
+    if (lock) locks.set(path, lock);
+    else locks.delete(path);
+  }
   try {
-    const list = [...state.lockedImages.values()].map(lock => ({ path: lock.path, index: lock.index }));
-    localStorage.setItem(LOCKED_IMAGES_STORAGE_KEY, JSON.stringify(list));
+    localStorage.setItem(LOCKED_IMAGES_STORAGE_KEY, JSON.stringify([...locks.values()]));
   } catch { /* ignore */ }
 }
 
@@ -1280,12 +1290,11 @@ function overlayLocks(slots) {
   if (!state.lockedImages.size || !slots.length) return slots;
   const reserved = lockedReservations(slots.length);
   if (!reserved.size) return slots;
-  const lockedPaths = new Set(reserved.values());
-  for (let i = 0; i < slots.length; i++) {
-    if (lockedPaths.has(slots[i]) && reserved.get(i) !== slots[i]) slots[i] = null;
-  }
   for (const [index, path] of reserved) {
-    if (index >= 0 && index < slots.length) slots[index] = path;
+    // Trade places, or a lock moved since this board was up would leave a hole where it was.
+    const from = slots.indexOf(path);
+    if (from !== -1) slots[from] = slots[index];
+    slots[index] = path;
   }
   return slots;
 }
@@ -1341,7 +1350,7 @@ function lockImage(path) {
   if (!path || isLocked(path)) return;
   const index = state.displayedSlots.indexOf(path);
   state.lockedImages.set(path, { path, index: index >= 0 ? index : null });
-  persistLockedImages();
+  persistLockedImages(path);
   refreshLockedCellDecorations();
   // The warmed-up next slideshow set was planned without this lock.
   clearSlideshowPreload();
@@ -1358,7 +1367,7 @@ function lockImage(path) {
 function unlockImage(path) {
   if (!isLocked(path)) return;
   state.lockedImages.delete(path);
-  persistLockedImages();
+  persistLockedImages(path);
   refreshLockedCellDecorations();
   clearSlideshowPreload();
   scheduleSlideshowPreload();
@@ -1842,11 +1851,12 @@ function swapSlots(from, to) {
   [slots[from], slots[to]] = [slots[to], slots[from]];
   let lockChanged = restickLockAt(from);
   lockChanged = restickLockAt(to) || lockChanged;
-  if (lockChanged) persistLockedImages();
+  if (lockChanged) persistLockedImages(slots[from], slots[to]);
   renderGrid(slots);
   boardMotion.swapped(a, b);
   syncHistoryHead();               // keep the current set's history entry in sync
-  if (state.slideshow) rescheduleSlideshowTick();
+  // The next board may have been prepared with the lock where it was.
+  if (state.slideshow || lockChanged) rescheduleSlideshowTick();
 }
 
 function canUndoSwap({ board, from, to, atFrom, atTo }) {
@@ -2077,12 +2087,7 @@ function nextChronoOffset() {
   if (state.displayMode !== 'chrono') return state.chronoOffset;
   // A world between two pages took nothing from them.
   if (state.browseMode === 'categorized' && worldMode.boardId) return state.chronoOffset;
-  // Step by the board actually on screen, not by `imageCount`: merging makes those differ, and a
-  // page step that assumed the unmerged size would skip past images nobody ever saw. Merged boards
-  // vary, so this is the best available answer rather than an exact one — it can only overlap or
-  // page short by a tile or two, never leave a gap.
-  const step = Math.max(1, displayedSlotCount() - state.emptyCount);
-  const next = state.chronoOffset + step;
+  const next = state.chronoOffset + chronoPageLength();
   // `next` is a page start, not an image index. Clamping it to the last index
   // (as this used to) let it settle mid-page, where the page degraded to a
   // single image and then never moved again — every later advance re-pushed
@@ -2090,6 +2095,17 @@ function nextChronoOffset() {
   // wrap to the newest instead: chrono is the only mode that can run out, and
   // a slideshow that loops beats one that freezes.
   return next >= boardSource(null).length ? 0 : next;
+}
+
+// How many images of the timeline this page went through, so that the next one starts with the first image
+// not seen yet. Not the number of tiles: a locked one is no part of the page, and a hidden one has left the pool.
+function chronoPageLength() {
+  const shown = new Set(state.displayedSlots);
+  const length = usesBlendPool() ? 0 // two timelines at once
+    : boardSource(null).slice(state.chronoOffset).findIndex(({ path }) => !shown.has(path) && !isLocked(path));
+  if (length > 0) return length;
+  // Up to the last image, or the page is not on the board yet.
+  return Math.max(1, displayedSlotCount() - state.emptyCount - state.displayedSlots.filter(isLocked).length);
 }
 
 function buildNextSlideshowPlan() {
@@ -2870,6 +2886,7 @@ function loadImagePool(images, label, mode, { folder = null, partial = false } =
   }
   state.allImages = [...images].sort((a, b) => b.modified - a.modified);
   state.folder = folder;
+  if (mode === 'favorites' && state.browseMode !== 'favorites') lastNonFavoritesMode = state.browseMode;
   state.browseMode = mode;
   state.viewedBrowseMode = mode;
   state.chronoOffset = 0;
@@ -2958,6 +2975,7 @@ async function enterMultiMode() {
   normalizeMultiFolderFilter({ defaultAll: false });
   const folders = uniqueFolders(enabledMultiFolders());
   const current = claimPoolLoad();
+  state.viewedBrowseMode = 'multi';  // a library scan that ends now must see where the user went
   if (!folders.length) {
     loadImagePool([], 'No multi-folders enabled', 'multi');
     return;
@@ -3027,7 +3045,7 @@ async function toggleMultiFolder(folder) {
 let favoritesRenaming = null;
 let favoritesDeleteArmed = null;
 let favoritesDeleteTimer = null;
-// Where Shift+F comes back to. Captured on the way in, so it is always a mode that just worked.
+// Where Shift+F comes back to. Captured on the way in (`loadImagePool`), so it is always a mode that just worked.
 let lastNonFavoritesMode = 'multi';
 
 function isFavorite(path) {
@@ -3093,6 +3111,7 @@ async function loadFavorites() {
     installFavorites(await window.viewerAPI.loadFavorites());
   } catch (error) {
     console.error('Failed to load favorites:', error);
+    if (typeof error === 'string') showToast(error);
     installFavorites(null);
   }
 }
@@ -3121,6 +3140,8 @@ function dropIfLeftFavoritesPool(path) {
   if (state.browseMode !== 'favorites' || favoritePoolIncludes(path)) return;
   if (state.displayedSlots.includes(path)) removeDisplayedImage(path);
   else state.allImages = state.allImages.filter(image => image.path !== path);
+  // Or the next change of the view brings it back.
+  state.looseImages = state.looseImages.filter(image => image.path !== path);
 }
 
 // An edit made in ANOTHER window — a floating viewer's right-click menu, or the second grid
@@ -3204,6 +3225,7 @@ async function renameFavoriteList(from, to) {
     if (state.browseMode === 'favorites') {
       folderNameEl.textContent = favoritesPoolLabel(state.allImages.length);
     }
+    persistSettings();
   }
   renderFavoritesPanel();
   renderFolderButton();
@@ -3289,7 +3311,7 @@ async function enterFavoritesMode() {
   } catch (error) {
     if (!current()) return;
     console.error('Failed to load favorites:', error);
-    showToast('Failed to load favorites');
+    showToast(typeof error === 'string' && error ? error : 'Failed to load favorites');
   } finally {
     if (current()) setFolderLoading(false);
   }
@@ -3315,7 +3337,6 @@ function toggleFavoritesMode() {
     switchBrowseMode(lastNonFavoritesMode);
     return;
   }
-  lastNonFavoritesMode = state.browseMode;
   switchBrowseMode('favorites');
 }
 
@@ -3760,8 +3781,9 @@ async function enterGeoMode() {
     await enterCategorizedMode(state.categorizedRoot, { targetMode: 'geo' });
     return;
   }
+  const current = claimPoolLoad();
   if (!state.categorizedSets.length) await loadCategorizedSets();
-  applyGeoPool();
+  if (current()) applyGeoPool();
 }
 
 // ==============================
@@ -3841,8 +3863,9 @@ async function enterBlendMode(mode) {
     await enterCategorizedMode(state.categorizedRoot, { targetMode: mode });
     return;
   }
+  const current = claimPoolLoad();
   if (!state.categorizedSets.length) await loadCategorizedSets();
-  applyBlendPool(mode);
+  if (current()) applyBlendPool(mode);
 }
 
 // The ratio only changes how the next board is DEALT, never what is in the pool — so this rebuilds
@@ -3939,7 +3962,7 @@ async function removeFromGeoSets(path) {
     announce(`${baseName(path)} removed from geo sets`);
   } catch (error) {
     state.geoExcludedPaths.delete(path);
-    showToast('Could not save the geo-set exclusion');
+    showToast(typeof error === 'string' && error ? error : 'Could not save the geo-set exclusion');
     console.error('Failed to exclude from geo sets:', error);
   }
 }
@@ -4102,7 +4125,7 @@ function noteTypes(types, cameFrom) {
   const known = appSettings.typesKnown;
   if (known.join('\n') === types.join('\n')) return;
   appSettings.typesKnown = types;
-  typesUnsaved = !startupDone;
+  unsavedAtStartup = !startupDone;
   if (appSettings.typesTicked) {
     if (known.length) {
       const follow = ticked => mediaFilter.followTypes(ticked, known, types, cameFrom);
@@ -4120,7 +4143,6 @@ function noteTypes(types, cameFrom) {
   const startupText = startup.text || now.text;
   if (startupText) {
     appSettings.startupView = { ...mediaFilter.normalize(appSettings.startupView), text: startupText };
-    viewUnsaved = true;
   }
   appSettings.typesTicked = true;
   syncViewPanel();
@@ -4137,7 +4159,9 @@ function finalizeCategorizedImagePool(images, label) {
   clearSlideshowPreload();
   state.poolIsPartial = false;
   resetImageFailures();
-  state.allImages = [...images].sort((a, b) => b.modified - a.modified);
+  // What was taken off the board while the scan ran stays off: undo still has it.
+  const removed = new Set(undoStack.filter(entry => entry.removal).map(entry => entry.path));
+  state.allImages = images.filter(image => !removed.has(image.path)).sort((a, b) => b.modified - a.modified);
   state.folder = null;
   state.browseMode = 'categorized';
   state.viewedBrowseMode = 'categorized';
@@ -4217,6 +4241,12 @@ async function enterCategorizedMode(
     const initialImageTarget = Math.max(1, state.imageCount - state.emptyCount);
     if (filtered.length < initialImageTarget && !payload.done) return;
     if (!filtered.length) return;
+    // Gone to another source: the first images must not pull the user back. Someone who only changed what is
+    // ticked and has nothing on the board yet still waits for them.
+    if (!current() && (state.allImages.length || state.viewedBrowseMode !== 'categorized')) {
+      settleEager(false);
+      return;
+    }
 
     state.categorizedRoot = root;
     loadImagePool(filtered, baseName(root), 'categorized', { partial: true });
@@ -4227,11 +4257,10 @@ async function enterCategorizedMode(
   const finalize = (async () => {
     try {
       const scan = await window.viewerAPI.scanCategorizedRoot(root, scanId);
-      // Two ways this scan can be obsolete by now: another categorized scan
-      // started (scanNumber), or the user moved to a different SOURCE entirely
-      // while this one ran (current) — a folder scan that finished first used
-      // to be silently replaced by this one seconds later.
-      if (scanNumber !== categorizedScanSequence || !current()) {
+      // Obsolete once another scan has started, or when the user chose this library and then something else.
+      // Anything else they did meanwhile (a tick, the view, another mode, folders for a while) still needs
+      // what it found: without it the library would stay at the images known at that moment.
+      if (scanNumber !== categorizedScanSequence || (!current() && state.categorizedRoot !== root)) {
         // The native side now believes this window holds the scan it just threw away.
         labelsNeedEverything = true;
         return false;
@@ -4249,6 +4278,12 @@ async function enterCategorizedMode(
       // them any earlier would resolve nothing and drop every set as empty.
       await loadCategorizedSets();
       await loadWorlds();
+      if (scanNumber !== categorizedScanSequence) return false;
+      if (!current()) {
+        // The board belongs to what the user is at now.
+        targetMode = state.viewedBrowseMode;
+        if (!usesCategorizedRoot(targetMode)) return false;
+      }
       if (targetMode === 'worlds') {
         applyWorldsPool();
         return true;
@@ -4263,7 +4298,7 @@ async function enterCategorizedMode(
       }
       const filtered = categorizedFilteredImages('categorized');
       const poolLabel = categorizedPoolLabel('categorized');
-      if (partialPoolShown) {
+      if (partialPoolShown || !current()) {
         finalizeCategorizedImagePool(filtered, poolLabel);
       } else {
         loadImagePool(filtered, poolLabel, 'categorized');
@@ -4271,7 +4306,7 @@ async function enterCategorizedMode(
       return true;
     } catch (error) {
       if (scanNumber === categorizedScanSequence && current()) {
-        showToast('Failed to load categorized root');
+        showToast(typeof error === 'string' && error ? error : 'Failed to load categorized root');
         console.error(error);
       }
       return false;
@@ -4281,7 +4316,7 @@ async function enterCategorizedMode(
       if (scanNumber === categorizedScanSequence) {
         state.poolIsPartial = false; // also when the scan failed: more is not coming
         categorizedScanProgress = null;
-        setFolderLoading(false);
+        if (current()) setFolderLoading(false);
       }
     }
   })();
@@ -4517,7 +4552,7 @@ function setView(changes) {
 // last as long as the window, and are kept out of what is saved here.
 function changeViewByHand(changes) {
   appSettings.startupView = mediaFilter.change(mediaFilter.normalize(appSettings.startupView), changes);
-  viewUnsaved = true;
+  if (!startupDone) unsavedAtStartup = true;
   setView(changes);
   persistSettings();
 }
@@ -6406,80 +6441,92 @@ function setShortcutsOpen(open) {
 // ==============================
 // Persist settings
 // ==============================
-// The view is sent only when it was changed in THIS window. Any other save would put this window's older copy
-// over what another window has set since.
-let viewUnsaved = false;
+// What the file holds as far as this window knows, as JSON per setting. Only what was changed in THIS window is
+// sent: its older copy of the rest would go over what another window has set since.
+const savedSettings = {};
+
+function noteSavedSettings(settings) {
+  for (const [key, value] of Object.entries(settings)) savedSettings[key] = JSON.stringify(value ?? null);
+}
 
 async function persistSettings() {
   if (!startupDone) return;
-  const startupView = viewUnsaved ? appSettings.startupView : null;
-  viewUnsaved = false;
+  const changes = Object.fromEntries(Object.entries(currentSettings())
+    .filter(([key, value]) => JSON.stringify(value ?? null) !== (savedSettings[key] ?? 'null')));
+  if (!Object.keys(changes).length) return;
+  const before = { ...savedSettings };
+  noteSavedSettings(changes);
   try {
-    await window.viewerAPI.saveSettings({
-      folder:            state.folder,
-      browseMode:        state.browseMode,
-      multiFolders:      state.multiFolders,
-      multiFolderFilter: [...state.multiFolderFilter],
-      categorizedRoot:   state.categorizedRoot,
-      categorizedCategoryFilter: [...state.categorizedCategoryFilter],
-      // The country selection persists; which set it happens to be showing does not — that is
-      // re-rolled on every new board, so saving it would only pin one random draw. This is the
-      // geo SCOPE, not a mode switch: `browseMode` alone decides whether it drives the pool.
-      categorizedSetMode: state.setMode === 'off' ? null : state.setMode,
-      categorizedSetCountry: state.setCountry,
-      // Which favorites list the pool is narrowed to. The favorites themselves live in their own
-      // file — this is only the view onto them.
-      favoritesList:     state.favoritesList,
-      worldId:           worldMode.only,
-      worldsTicked:      worldMode.ticked,
-      worldsEvery:       worldMode.every,
-      mixGeoRatio:       state.mixRatio,
-      altGeoRatio:       state.altRatio,
-      // Merging is a layout layer, not a source, so it persists on its own axis and stays put
-      // across every browse-mode switch.
-      mergeCellsEnabled: state.mergeEnabled,
-      mergeCellsRatio:   state.mergeRatio,
-      tallPortraits:     state.tallCells !== 'off',
-      tallCells:         state.tallCells,
-      wideCells:         state.wideCells,
-      startupBrowseMode: appSettings.startupBrowseMode,
-      startupFolder:     null,
-      startupMultiFolders: appSettings.startupMultiFolders,
-      startupMultiFolderFilter: appSettings.startupMultiFolderFilter,
-      startupCategorizedRoot: appSettings.startupCategorizedRoot,
-      startupCategorizedCategoryFilter: appSettings.startupCategorizedCategoryFilter,
-      startupView,
-      typesTicked: appSettings.typesTicked,
-      typesKnown: appSettings.typesKnown,
-      imageCount:        state.imageCount,
-      emptyCount:        state.emptyCount,
-      displayMode:       state.displayMode,
-      slideshowDuration: state.slideshowDuration,
-      zoomFillEnabled: appSettings.zoomFillEnabled,
-      zoomFillLevel: appSettings.zoomFillLevel,
-      zoomFillAmount: appSettings.zoomFillAmount,
-      zoomFillVersion: appSettings.zoomFillVersion,
-      zoomFillBiasDirection: appSettings.zoomFillBiasDirection,
-      zoomFillBiasAmount: appSettings.zoomFillBiasAmount,
-      squareAppCorners:  appSettings.squareAppCorners,
-      focusIndicators:   appSettings.focusIndicators,
-      firstAutoOpenSlideshow: appSettings.firstAutoOpenSlideshow,
-      secondaryAutoOpenSlideshow: appSettings.secondaryAutoOpenSlideshow,
-      autoSlideshowSource: appSettings.autoSlideshowSource,
-      autoHideUiOnStartup: appSettings.autoHideUiOnStartup,
-      instantFilterCategorized: appSettings.instantFilterCategorized,
-      autoCropUi: appSettings.autoCropUi,
-      autoCropPreferReady: appSettings.autoCropPreferReady,
-      autoCropModel: appSettings.autoCropModel,
-      firstDisplayFolderEnabled: false,
-      firstDisplayFolder: null,
-      secondaryDisplayFolderEnabled: false,
-      secondaryDisplayFolder: null,
-    });
+    await window.viewerAPI.saveSettings(changes);
   } catch (error) {
-    if (startupView) viewUnsaved = true;
+    // Sent again with the next save.
+    for (const key of Object.keys(changes)) savedSettings[key] = before[key];
     console.error('Failed to save the settings:', error);
   }
+}
+
+function currentSettings() {
+  return {
+    folder:            state.folder,
+    browseMode:        state.browseMode,
+    multiFolders:      state.multiFolders,
+    multiFolderFilter: [...state.multiFolderFilter],
+    categorizedRoot:   state.categorizedRoot,
+    categorizedCategoryFilter: [...state.categorizedCategoryFilter],
+    // The country selection persists; which set it happens to be showing does not — that is
+    // re-rolled on every new board, so saving it would only pin one random draw. This is the
+    // geo SCOPE, not a mode switch: `browseMode` alone decides whether it drives the pool.
+    categorizedSetMode: state.setMode === 'off' ? null : state.setMode,
+    categorizedSetCountry: state.setCountry,
+    // Which favorites list the pool is narrowed to. The favorites themselves live in their own
+    // file — this is only the view onto them.
+    favoritesList:     state.favoritesList,
+    worldId:           worldMode.only,
+    worldsTicked:      worldMode.ticked,
+    worldsEvery:       worldMode.every,
+    mixGeoRatio:       state.mixRatio,
+    altGeoRatio:       state.altRatio,
+    // Merging is a layout layer, not a source, so it persists on its own axis and stays put
+    // across every browse-mode switch.
+    mergeCellsEnabled: state.mergeEnabled,
+    mergeCellsRatio:   state.mergeRatio,
+    tallPortraits:     state.tallCells !== 'off',
+    tallCells:         state.tallCells,
+    wideCells:         state.wideCells,
+    startupBrowseMode: appSettings.startupBrowseMode,
+    startupFolder:     null,
+    startupMultiFolders: appSettings.startupMultiFolders,
+    startupMultiFolderFilter: appSettings.startupMultiFolderFilter,
+    startupCategorizedRoot: appSettings.startupCategorizedRoot,
+    startupCategorizedCategoryFilter: appSettings.startupCategorizedCategoryFilter,
+    startupView: appSettings.startupView,
+    typesTicked: appSettings.typesTicked,
+    typesKnown: appSettings.typesKnown,
+    imageCount:        state.imageCount,
+    emptyCount:        state.emptyCount,
+    displayMode:       state.displayMode,
+    slideshowDuration: state.slideshowDuration,
+    zoomFillEnabled: appSettings.zoomFillEnabled,
+    zoomFillLevel: appSettings.zoomFillLevel,
+    zoomFillAmount: appSettings.zoomFillAmount,
+    zoomFillVersion: appSettings.zoomFillVersion,
+    zoomFillBiasDirection: appSettings.zoomFillBiasDirection,
+    zoomFillBiasAmount: appSettings.zoomFillBiasAmount,
+    squareAppCorners:  appSettings.squareAppCorners,
+    focusIndicators:   appSettings.focusIndicators,
+    firstAutoOpenSlideshow: appSettings.firstAutoOpenSlideshow,
+    secondaryAutoOpenSlideshow: appSettings.secondaryAutoOpenSlideshow,
+    autoSlideshowSource: appSettings.autoSlideshowSource,
+    autoHideUiOnStartup: appSettings.autoHideUiOnStartup,
+    instantFilterCategorized: appSettings.instantFilterCategorized,
+    autoCropUi: appSettings.autoCropUi,
+    autoCropPreferReady: appSettings.autoCropPreferReady,
+    autoCropModel: appSettings.autoCropModel,
+    firstDisplayFolderEnabled: false,
+    firstDisplayFolder: null,
+    secondaryDisplayFolderEnabled: false,
+    secondaryDisplayFolder: null,
+  };
 }
 
 async function addStartupSlideshowFolder() {
@@ -6753,6 +6800,7 @@ zoomBiasDisplay.addEventListener('click', e => {
 zoomBiasDisplay.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
+    e.stopPropagation();             // Space is also a new set
     zoomBiasDisplay.click();
   }
 });
@@ -7102,7 +7150,8 @@ syncViewPanel();
 // ==============================
 document.addEventListener('keydown', e => {
   const focused = document.activeElement;
-  if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA')) return;
+  const leavesControl = e.key === 'Escape' && ['checkbox', 'range'].includes(focused?.type);
+  if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA') && !leavesControl) return;
 
   // ? — toggle the shortcut reference. Every layout that has a '?' reports it
   // as e.key regardless of which chord produces it, so no need to spell those out.
@@ -7253,8 +7302,10 @@ document.addEventListener('keydown', e => {
       closeSlideshowTimerPopover({ restoreFocus: true });
       return;
     }
+    if (viewPanel.classList.contains('open')) { setViewPanelOpen(false); return; }
     if (state.settingsOpen) { setSettingsOpen(false); return; }
     if (state.uiHidden)     { setUiHidden(false);     return; }
+    setFolderPanelOpen(false);
     return;
   }
 
@@ -7357,6 +7408,12 @@ function withoutBlockedLevels(view) {
   const levels = { ...view.levels };
   for (const key of AGENT_BLOCKED_LEVELS) levels[key] = 'hide';
   return { ...view, levels };
+}
+
+// Before an agent changes what the board draws from: its images must not bring the blocked levels along.
+function hideBlockedLevels() {
+  state.view = mediaFilter.normalize(withoutBlockedLevels(state.view));
+  syncViewPanel();
 }
 
 // The name without what the cut-out text may hold. The file name stays: it is how an agent finds the picture.
@@ -7503,7 +7560,8 @@ window.SIV = {
         path,
         filename: baseName(path),
         category: usesCategorizedRoot() ? categoryForPath(path) : null,
-        worldRole: isVeiled(path) ? null : displayedWorld()?.pictures.find(one => one.path === path)?.role || null,
+        worldRole: isVeiled(path) || held ? null
+          : screenRedact.cutOut(displayedWorld()?.pictures.find(one => one.path === path)?.role || '') || null,
         favorite: isFavorite(path),
         favoriteLists: [...favoriteListsFor(path)],
         blurred: isVeiled(path),
@@ -7528,6 +7586,7 @@ window.SIV = {
   // leaving it restores the category pool. The blocked-category guard holds in both.
   async setBrowseMode(mode) {
     if (!BROWSE_MODES.includes(mode)) throw new Error(`Unknown browse mode: ${mode}`);
+    hideBlockedLevels();
     await switchBrowseMode(mode);
     return this.getState();
   },
@@ -7546,6 +7605,7 @@ window.SIV = {
     if (country && !state.categorizedSets.some(set => (set.country || set.title) === country)) {
       throw new Error(`No geo sets for: ${country}`);
     }
+    hideBlockedLevels();
     const target = usesBlendPool() ? state.browseMode : 'geo';
     state.viewedBrowseMode = target;
     renderFolderPanelSections();
@@ -7558,6 +7618,7 @@ window.SIV = {
   worlds: () => worldMode.list.map(worldSummary),
   // null = any world. Enters worlds mode.
   async setWorld(id = null) {
+    hideBlockedLevels();
     await switchBrowseMode('worlds');
     if (id && !worldById(id)) throw new Error(`Unknown world: ${id}`);
     selectWorld(id);
@@ -7566,6 +7627,7 @@ window.SIV = {
   },
   // Worlds as a category of Categorized: every how many boards is one world's. Enters Categorized.
   async setWorldsCategory(ticked, every = worldMode.every) {
+    hideBlockedLevels();
     if ([2, 3, 4, 8].includes(every)) worldMode.every = every;
     if (!hasCategorizedScan()) await enterCategorizedMode();
     setWorldsTicked(!!ticked);
@@ -7573,7 +7635,12 @@ window.SIV = {
     return this.getState().worlds;
   },
   // Asks the local model, 15 to 30 seconds per world. Resolves to the new ids.
-  makeWorlds: ({ wish = '', count = 1, fromImage = null } = {}) => makeWorlds({ wish, count, fromImage }),
+  async makeWorlds({ wish = '', count = 1, fromImage = null } = {}) {
+    if (fromImage && (isVeiled(fromImage) || (isPrivate(labelsFor(fromImage)) && !state.agentPrivate))) {
+      throw new Error('That image is blocked or private');
+    }
+    return makeWorlds({ wish, count, fromImage });
+  },
 
   // The tile split for a mixed board: 0 = all categorized, 100 = all geo. Rounded to the same 5%
   // steps the slider uses. Only meaningful in mix mode, but settable from anywhere.
@@ -7652,6 +7719,7 @@ window.SIV = {
   },
   // null = every favorite. Enters favorites mode, the way picking a list in the panel does.
   async setFavoritesList(list = null) {
+    hideBlockedLevels();
     selectFavoritesList(list);
     return this.getState();
   },
@@ -7666,14 +7734,14 @@ window.SIV = {
     const wanted = (Array.isArray(names) ? names : [])
       .filter(n => state.categorizedCategories.some(c => c.name === n));
     state.categorizedCategoryFilter = new Set(wanted);
-    state.view = mediaFilter.normalize(withoutBlockedLevels(state.view));
+    hideBlockedLevels();
     applyCategorizedFilter();
     return [...state.categorizedCategoryFilter];
   },
   // Every category, and none of the blocked levels — the safe "show me everything".
   selectAllSafe() {
     state.categorizedCategoryFilter = new Set(state.categorizedCategories.map(c => c.name));
-    state.view = mediaFilter.normalize(withoutBlockedLevels(state.view));
+    hideBlockedLevels();
     applyCategorizedFilter();
     return [...state.categorizedCategoryFilter];
   },
@@ -7700,6 +7768,7 @@ armStartupWatchdog();
     // with pinned images already in place.
     loadLockedImages();
     const s = await window.viewerAPI.loadSettings();
+    noteSavedSettings(s);
 
     state.imageCount       = Math.max(4, Math.min(99, s.imageCount || 9));
     state.emptyCount       = Math.max(0, Math.min(state.imageCount - 1, s.emptyCount || 0));
@@ -7753,7 +7822,7 @@ armStartupWatchdog();
     appSettings.firstAutoOpenSlideshow = !!(s.firstAutoOpenSlideshow || s.autoOpenSlideshow);
     appSettings.secondaryAutoOpenSlideshow = !!s.secondaryAutoOpenSlideshow;
     const loadedStartupBrowseMode = normalizeBrowseMode(s.startupBrowseMode);
-    const loadedAutoSource = ['folders', 'categorized', 'geo', 'mix', 'alt', 'worlds'].includes(s.autoSlideshowSource)
+    const loadedAutoSource = ['folders', 'categorized', 'geo', 'mix', 'alt', 'worlds', 'favorites'].includes(s.autoSlideshowSource)
       ? s.autoSlideshowSource
       : autoSlideshowSourceForMode(loadedStartupBrowseMode);
     appSettings.autoSlideshowSource = loadedStartupBrowseMode === 'multi'
@@ -7812,7 +7881,8 @@ armStartupWatchdog();
     ]);
     window.viewerAPI.onAutocropResult(view => {
       if (view.clean) readyImages.add(view.path);
-      if (wantedCrops.has(view.path)) noteCropView(view);
+      // Those looked up with their shape too, or their upright picture is never offered to a tall cell.
+      if (wantedCrops.has(view.path) || cropsAsked.has(view.path)) noteCropView(view);
     }).catch(error => console.error('Failed to listen for crops:', error));
     window.viewerAPI.onAutocropSitting(minutes => onAutocropSitting(minutes)
       .catch(error => console.error('Auto-crop sitting failed:', error)));
@@ -7886,7 +7956,7 @@ armStartupWatchdog();
 
   startupDone = true;
   motion.start(); // what startup put in place stood still; the folder modes slide from here on
-  if (typesUnsaved || viewUnsaved) persistSettings();
+  if (unsavedAtStartup) persistSettings();
   if (shouldAutoStartSlideshow() && state.allImages.length) {
     startSlideshow();
   }

@@ -328,7 +328,7 @@ async function makeWorlds({ wish = '', count = 1, fromImage = null } = {}) {
     return made;
   } catch (error) {
     // Those finished before it went wrong are kept.
-    await loadWorlds();
+    await worldsChanged();
     showToast(String(error));
     worldsStatus.textContent = String(error);
     return [];
@@ -378,14 +378,14 @@ async function deleteWorld(id) {
   }
 }
 
-// From any window. The board only changes if its world is gone.
+// From any window. The board only changes if its world is gone, or if there was none to show.
 async function worldsChanged() {
   if (worldMode.loadedRoot === null) return;
   const had = worldMode.poolId;
   const before = new Set(worldMode.list.map(world => world.id));
   await loadWorlds();
   followWorldsInCategorized(before);
-  if (state.browseMode === 'worlds' && had !== worldMode.poolId) applyWorldsPool();
+  if (state.browseMode === 'worlds' && (had !== worldMode.poolId || !worldMode.poolId)) applyWorldsPool();
 }
 
 // ------------------------------------------------------------ the tab

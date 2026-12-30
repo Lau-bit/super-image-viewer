@@ -15,13 +15,14 @@ This repository is intentionally small. Keep it that way.
 
 The frontend is plain HTML/CSS/JavaScript. There is no bundler step for `src`; Tauri serves the files directly from `src`.
 
-Native behavior lives in `src-tauri/src/lib.rs`. Settings are serialized with camelCase names and saved in the platform app data directory. Keep setting migrations backward compatible when renaming fields.
+Native behavior lives in `src-tauri/src/lib.rs`. Settings are serialized with camelCase names and saved in the platform app data directory. Keep setting migrations backward compatible when renaming fields. A window sends only the settings it changed itself (`persistSettings`), and `change_settings` lays them over the file: several windows share it, and each has read it once. Files the app writes back (`read_json`) are never taken for empty when they cannot be read.
 
 Window labels matter:
 
 - `main` is the first window.
 - `viewer-1` is the second window.
 - `viewer-2` and later are third-plus windows.
+- A closed window's label is used again, so a second window that is opened anew is `viewer-1` again.
 
 Startup folders and auto-slideshow apply only to the first and second windows. Third-plus windows should open empty.
 
