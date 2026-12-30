@@ -11,6 +11,12 @@ if (!invoke || !listen || !dialog || !convertFileSrc) {
   console.error('Tauri API is not available.');
 }
 
+// For what is sent to this window only: a plain listen hears what was sent to the others too.
+const listenHere = (name, callback) => {
+  const { label } = tauri.webviewWindow.getCurrentWebviewWindow();
+  return listen(name, event => callback(event.payload), { target: { kind: 'WebviewWindow', label } });
+};
+
 window.viewerAPI = {
   selectFolder: async () => {
     const selected = await dialog.open({
@@ -80,6 +86,10 @@ window.viewerAPI = {
     invoke('autocrop_get', { paths, detect, nextBoard, root }),
   // Width and height of each image as it is shown (image_shape.rs), for the tall and wide cells.
   getImageShapes: (paths) => invoke('image_shapes', { paths }),
+  // Groups of paths that show the same picture (same_picture.rs): as far as is known, and after comparing `paths`,
+  // which takes about a minute the first time and little after that.
+  knownCopies: () => invoke('known_copies'),
+  findCopies: (root, paths) => invoke('find_copies', { root, paths }),
   // Paths of the images known to show without UI.
   autocropReady: () => invoke('autocrop_ready'),
   // With `minutes` it is a sitting, which ends by itself.
@@ -107,13 +117,18 @@ window.viewerAPI = {
     naturalH: naturalHeight,
     veiled,
   }),
-  // The path of an image whose own window has closed, and where that window was on this page
-  // ({ x, y, width, height } in px, or null). For this window only: a plain listen hears
-  // what was sent to the others too.
-  onImageWindowClosed: (callback) => {
-    const { label } = tauri.webviewWindow.getCurrentWebviewWindow();
-    return listen('image-window-closed', event => callback(event.payload.path, event.payload.place), { target: { kind: 'WebviewWindow', label } });
-  },
+  // Closing an image's own window takes three steps, so that the board can take the image over
+  // without a gap: Rust holds the close and asks the window how it shows the image (leaving), the
+  // window answers (leave), the board gets it (closing) and says when the window may go (letGo).
+  // Rust closes it anyway when nobody answers in time, or when it is closed again.
+  onImageWindowLeaving: (callback) => listenHere('image-window-leaving', callback),
+  imageWindowLeave: (view) => invoke('image_window_leave', { view }),
+  // { path, place, view }: `place` is where the window is on this page ({ x, y, width, height } in px,
+  // or null), `view` what imageWindowLeave was given.
+  onImageWindowClosing: (callback) => listenHere('image-window-closing', ({ label, ...image }) =>
+    callback(image, () => invoke('image_window_let_go', { label }).catch(console.error))),
+  // The path of an image whose own window is gone.
+  onImageWindowClosed: (callback) => listenHere('image-window-closed', callback),
   getAssignedImagePath: () => invoke('get_assigned_image_path'),
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
   viewLogShow: () => invoke('view_log_show').catch(() => {}),

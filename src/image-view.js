@@ -104,6 +104,10 @@ function closeWindow() {
   window.viewerAPI.windowClose().catch(() => window.close());
 }
 
+// Closed in any way. The board shows the image shrinking back into its tile, from how it is seen here.
+window.viewerAPI.onImageWindowLeaving(() => window.viewerAPI.imageWindowLeave(
+  { scale, panX, panY, width: window.innerWidth })).catch(console.error);
+
 function minimizeWindow() {
   closeContextMenu();
   window.viewerAPI.windowMinimize().catch(console.error);

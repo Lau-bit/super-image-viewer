@@ -2,6 +2,7 @@ mod shared_style;
 mod autocrop;
 mod image_shape;
 mod media_labels;
+mod same_picture;
 mod sidecar_lock;
 mod sitting;
 mod ui_boxes;
@@ -15,7 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     fs::File,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     io::{Read as IoRead, Write as IoWrite},
     path::{Path, PathBuf},
     sync::{
@@ -392,6 +393,9 @@ struct AppState {
     image_veils: Mutex<HashSet<String>>,
     /// Floating image window label -> the app window that opened it.
     image_owners: Mutex<HashMap<String, String>>,
+    /// Labels of the floating windows that are closing: held until their owner can take the image over,
+    /// then hidden, and destroyed when its way back to the tile is over.
+    leaving_images: Mutex<HashSet<String>>,
     /// (owner label, image path) pairs with a viewer mid-build. Distinct from
     /// `image_paths`, which holds *built* viewers: a registered label whose
     /// window has vanished is stale, but one of these is simply not ready yet.
@@ -1799,6 +1803,18 @@ fn collect_categorized_candidates(
     Ok(())
 }
 
+/// The first board is dealt from what a scan has found after a moment. In folder order that is the same old
+/// images every time; in no order it is a fair sample of the library.
+fn shuffle<T>(items: &mut [T]) {
+    let mut random = std::collections::hash_map::RandomState::new().build_hasher().finish() | 1;
+    for i in (1..items.len()).rev() {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        items.swap(i, (random % (i as u64 + 1)) as usize);
+    }
+}
+
 fn scan_categorized_root_blocking(
     app: AppHandle,
     window_label: String,
@@ -1814,6 +1830,7 @@ fn scan_categorized_root_blocking(
 
     let mut candidates = Vec::new();
     collect_categorized_candidates(&root_path, 0, &mut candidates)?;
+    shuffle(&mut candidates);
     let total = candidates.len();
     let cached_hashes = load_categorized_hashes(&app, &root);
 
@@ -2201,7 +2218,8 @@ fn register_owner_cascade_close(app: &AppHandle, owner_label: &str) {
                 .collect();
             for label in owned {
                 if let Some(image_window) = app.get_webview_window(&label) {
-                    let _ = image_window.close();
+                    // Not `close`: there is no board left to hand the image to.
+                    let _ = image_window.destroy();
                 }
             }
         });
@@ -2800,10 +2818,12 @@ fn window_minimize(window: WebviewWindow) -> Result<(), String> {
 /// Minimize every floating image viewer (`image-*` windows), whichever grid window opened it.
 /// The main/viewer grid windows are left alone — this is "get the pictures out of the way".
 #[tauri::command]
-fn minimize_image_windows(app: AppHandle) -> Result<usize, String> {
+fn minimize_image_windows(app: AppHandle, state: tauri::State<AppState>) -> Result<usize, String> {
     let mut count = 0;
     for (label, window) in app.webview_windows() {
-        if label.starts_with("image-") && window.minimize().is_ok() {
+        // Minimizing one that is closing, and hidden, would bring it back to the taskbar.
+        let leaving = state.leaving_images.lock().unwrap().contains(&label);
+        if label.starts_with("image-") && !leaving && window.minimize().is_ok() {
             count += 1;
         }
     }
@@ -2824,15 +2844,107 @@ struct PlaceOnPage {
     height: f64,
 }
 
-#[derive(Clone, Serialize)]
-struct ImageWindowClosed {
-    path: String,
-    place: Option<PlaceOnPage>,
+/// How a floating window shows its image: zoom, pan and the width of its page, in its own CSS px.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageView {
+    scale: f64,
+    pan_x: f64,
+    pan_y: f64,
+    width: f64,
 }
 
+#[derive(Clone, Serialize)]
+struct ImageWindowClosing {
+    label: String,
+    path: String,
+    place: Option<PlaceOnPage>,
+    view: ImageView,
+}
+
+/// A held close goes through after this, whoever has not answered.
+const LEAVE_LIMIT: Duration = Duration::from_millis(400);
+/// Destroying a window stalls the others for some 50 ms, so it waits until the image is home (image-home.js).
+const HOME_LIMIT: Duration = Duration::from_millis(600);
+
+/// Holds the close of a floating window until its owner has drawn the image under it, so that it can
+/// shrink back into its tile without a gap (image-home.js). False when the window can just close:
+/// there is no owner, or it is held already and is closed again.
+fn hold_image_close(app: &AppHandle, label: &str) -> bool {
+    let state = app.state::<AppState>();
+    let owner = state.image_owners.lock().unwrap().get(label).cloned();
+    if owner.and_then(|owner| app.get_webview_window(&owner)).is_none()
+        || !state.leaving_images.lock().unwrap().insert(label.to_string())
+        || app.emit_to(label, "image-window-leaving", ()).is_err()
+    {
+        return false;
+    }
+    let label = label.to_string();
+    std::thread::spawn(move || {
+        for (wait, destroy) in [(LEAVE_LIMIT, false), (HOME_LIMIT, true)] {
+            std::thread::sleep(wait);
+            let label = label.clone();
+            let Some(app) = APP.get() else { return };
+            let _ = app.run_on_main_thread(move || {
+                let Some(app) = APP.get() else { return };
+                let_image_window_go(app, &label);
+                if let Some(window) = app.get_webview_window(&label).filter(|_| destroy) {
+                    let _ = window.destroy();
+                }
+            });
+        }
+    });
+    true
+}
+
+/// Main thread only. Takes a closing window off the screen, which for the user is when it is closed: the
+/// same image can be opened again from here on.
+fn let_image_window_go(app: &AppHandle, label: &str) {
+    if !app.state::<AppState>().leaving_images.lock().unwrap().contains(label) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.hide();
+    }
+    image_closed(app, label);
+}
+
+/// Tells the owner, once, that this window no longer shows its image.
+fn image_closed(app: &AppHandle, label: &str) {
+    let state = app.state::<AppState>();
+    let path = state.image_paths.lock().unwrap().remove(label);
+    let owner = state.image_owners.lock().unwrap().get(label).cloned();
+    if let (Some(path), Some(owner)) = (path, owner) {
+        let _ = app.emit_to(owner.as_str(), "image-window-closed", path);
+    }
+}
+
+/// A floating window whose close is held says how it shows its image.
+#[tauri::command]
+fn image_window_leave(app: AppHandle, window: WebviewWindow, view: ImageView) {
+    let label = window.label().to_string();
+    let state = app.state::<AppState>();
+    let path = state.image_paths.lock().unwrap().get(&label).cloned();
+    let owner = state.image_owners.lock().unwrap().get(&label).cloned();
+    let (Some(path), Some(owner)) = (path, owner) else { return };
+    let place = place_on_page(&app, &label);
+    let _ = app.emit_to(owner.as_str(), "image-window-closing", ImageWindowClosing { label, path, place, view });
+}
+
+/// The owner has the image on screen, or has no use for it. Resolves when the window is off the screen.
+#[tauri::command]
+fn image_window_let_go(app: AppHandle, label: String) {
+    let_image_window_go(&app, &label);
+}
+
+/// Where an image's window is, seen from the page of its owner. `None` while either is minimized: Windows then
+/// has it at -32000, far from anything.
 fn place_on_page(app: &AppHandle, image_label: &str) -> Option<PlaceOnPage> {
     let owner_label = app.state::<AppState>().image_owners.lock().ok()?.get(image_label).cloned()?;
     let (window, owner) = (app.get_webview_window(image_label)?, app.get_webview_window(&owner_label)?);
+    if window.is_minimized().ok()? || owner.is_minimized().ok()? {
+        return None;
+    }
     let (at, size) = (window.inner_position().ok()?, window.inner_size().ok()?);
     let (page, scale) = (owner.inner_position().ok()?, owner.scale_factor().ok()?);
     Some(PlaceOnPage {
@@ -3054,31 +3166,19 @@ async fn open_image_window(
 
     let app_for_cleanup = app.clone();
     let label_for_cleanup = label.clone();
-    let place = Mutex::new(None);
     image_window.on_window_event(move |event| {
-        // Once it is destroyed it has no place any more.
-        if matches!(event, WindowEvent::CloseRequested { .. }) {
-            *place.lock().unwrap() = place_on_page(&app_for_cleanup, &label_for_cleanup);
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            if hold_image_close(&app_for_cleanup, &label_for_cleanup) {
+                api.prevent_close();
+            }
         }
         if !matches!(event, WindowEvent::Destroyed) {
             return;
         }
+        image_closed(&app_for_cleanup, &label_for_cleanup);
         let state = app_for_cleanup.state::<AppState>();
-        let path = state.image_paths.lock().unwrap().remove(&label_for_cleanup);
-        let owner = state
-            .image_owners
-            .lock()
-            .unwrap()
-            .remove(&label_for_cleanup);
-        // The tile it was opened from answers (boardMotion.imageClosed).
-        if let (Some(path), Some(owner)) = (path, owner) {
-            let place = place.lock().unwrap().take();
-            let _ = app_for_cleanup.emit_to(
-                owner.as_str(),
-                "image-window-closed",
-                ImageWindowClosed { path, place },
-            );
-        }
+        state.image_owners.lock().unwrap().remove(&label_for_cleanup);
+        state.leaving_images.lock().unwrap().remove(&label_for_cleanup);
     });
 
     Ok(())
@@ -3182,11 +3282,15 @@ pub fn run() {
             window_minimize,
             minimize_image_windows,
             window_close,
+            image_window_leave,
+            image_window_let_go,
             open_image_window,
             get_assigned_image_path,
             view_log_show,
             view_log_zoomed,
             image_shape::image_shapes,
+            same_picture::known_copies,
+            same_picture::find_copies,
             autocrop::autocrop_get,
             autocrop::autocrop_ready,
             autocrop::autocrop_precut,

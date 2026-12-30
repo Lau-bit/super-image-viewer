@@ -54,9 +54,16 @@ const MERGE_SPAN = BoardLayout.MERGE_SPAN;
 // are measured with every board: an image that leaves such a cell then has another to hand it to.
 const SPARE_SHAPES = 24;
 // About one image in fifty is a portrait. For a board that has to have some, this many are measured at a
-// time until enough are found, and this many times at most.
+// time until enough are found; this many times at most while the library is still being scanned.
 const PORTRAIT_SEARCH = 96;
 const PORTRAIT_SEARCHES = 4;
+// Getting to know the whole pool (`studyPool`): when it starts after a board, how many images it measures at a
+// time with what pause, and when copies are looked for again: after a while, or at once for a lot of new images.
+const STUDY_DELAY_MS = 3000;
+const STUDY_AT_ONCE = 400;
+const STUDY_PAUSE_MS = 60;
+const COPIES_EVERY_MS = 10 * 60 * 1000;
+const COPIES_AT_ONCE = 500;
 const TALL_CELL_CHOICES = ['off', 'auto', '1', '2', '3'];
 const MAX_WIDE_CELLS = 4;
 // Locked cells: the image stays put while the rest of the board refreshes, and
@@ -150,6 +157,9 @@ const state = {
   emptyCount: 0,
   displayMode: 'random',  // 'random' | 'chrono'
   chronoOffset: 0,        // index into allImages for chrono mode
+
+  // The scan is still going and `allImages` is what it has found so far.
+  poolIsPartial: false,
 
   displayedSlots: [],     // (string|null)[] — null = intentional empty slot
 
@@ -527,23 +537,26 @@ function displayedSlotCount() {
 // index is the same distribution without the copy; the fallback keeps the exact
 // old behaviour for the case index sampling is bad at (a board nearly as large
 // as the pool, where rejection sampling would spin).
+//
+// Every picture has one chance, however many copies of it there are. Portraits wait for their turn where every
+// board has to have some (turns.js). A copy or a waiting one still comes before an empty cell.
 function pickRandomFrom(images, n, exclude = null) {
   if (n <= 0 || !images.length) return [];
-  const ready = pickReadyFrom(images, n, exclude);
-  if (!ready.length) return pickEvenlyFrom(images, n, exclude);
-  return [...ready, ...pickEvenlyFrom(images, n - ready.length, new Set([...(exclude || []), ...ready]))];
+  const pool = Turns.onePerPicture(images, [...(exclude || []), ...(portraitsWanted() ? Turns.resting() : [])]);
+  const picks = pickReadyFrom(pool, n);
+  picks.push(...pickEvenlyFrom(pool, n - picks.length, new Set(picks)));
+  if (picks.length < n) picks.push(...pickEvenlyFrom(images, n - picks.length, new Set([...(exclude || []), ...picks])));
+  return picks;
 }
 
 // The share of a pick that goes to images known to show without UI. Never one that is still in the
 // history: with few of them ready, the same faces would come round every other set.
-function pickReadyFrom(images, n, exclude) {
+function pickReadyFrom(images, n) {
   if (!prefersReadyImages() || !readyImages.size) return [];
   let want = 0;
   for (let i = 0; i < n; i++) if (Math.random() < READY_IMAGE_SHARE) want++;
-  const seen = new Set(hist.stack.flatMap(entry => entry.slots));
-  const fresh = images.filter(({ path }) =>
-    readyImages.has(path) && !seen.has(path) && !(exclude && exclude.has(path)));
-  return pickEvenlyFrom(fresh, want);
+  const seen = picturesInHistory();
+  return pickEvenlyFrom(images.filter(({ path }) => readyImages.has(path) && !seen.has(Turns.pictureOf(path))), want);
 }
 
 function pickEvenlyFrom(images, n, exclude = null) {
@@ -714,7 +727,7 @@ function drawBoard(chronoOffset = state.chronoOffset, worldId = worldMode.boardI
   const maxTalls = state.tallCells === 'off' ? 0 : BoardLayout.maxTalls(cols, rows, count, blocks);
   const maxWides = state.wideCells ? Math.max(must.wide, 1 + Math.floor(Math.random() * state.wideCells)) : 0;
   const spares = maxTalls || maxWides
-    ? pickEvenlyFrom(source, SPARE_SHAPES, new Set([...lockedPaths, ...paths, ...reserves]))
+    ? pickEvenlyFrom(Turns.onePerPicture(source, [...lockedPaths, ...paths, ...reserves]), SPARE_SHAPES)
     : [];
   return {
     count, cols, rows, blocks, empties, paths, reserves, spares, maxTalls, maxWides, chronoOffset,
@@ -723,6 +736,7 @@ function drawBoard(chronoOffset = state.chronoOffset, worldId = worldMode.boardI
     portraits: null,
     locked: [...lockedPaths],
     pool: source,
+    poolIsPartial: state.poolIsPartial,
     // To notice that the pool was exchanged before the board is up.
     drawnFrom: state.allImages,
     worldId,
@@ -890,10 +904,11 @@ function bigCellFor(path, cell) {
     && !isTooSmallFor(path, cell, 'wide') ? 'wide' : '';
 }
 
+const isMeasured = path => imageShapes.has(path) && (!appSettings.autoCropUi || cropsAsked.has(path));
+
 function unmeasured(draw) {
   if (!draw.maxTalls && !draw.maxWides && !draw.blocks.length) return [];
-  return [...draw.locked, ...draw.paths, ...draw.reserves, ...draw.spares]
-    .filter(path => !imageShapes.has(path) || (appSettings.autoCropUi && !cropsAsked.has(path)));
+  return [...draw.locked, ...draw.paths, ...draw.reserves, ...draw.spares].filter(path => !isMeasured(path));
 }
 
 // Whether a board can be laid out with what is known now.
@@ -907,23 +922,70 @@ async function prepareDraw(draw) {
   if (draw.portraitsWanted && !draw.portraits) draw.portraits = await findPortraits(draw);
 }
 
-// Portraits for a board that has too few: from the ones met so far, and by measuring more of the pool when
-// those run out. None that is still in the history, or the same few would come round all the time.
+// Portraits for a board that has too few, each in its turn (turns.js). None that is still in the history, or in
+// a small folder the same few would come round all the time.
+//
+// Whether all of them have had their turn shows only when the whole pool is measured. `studyPool` does that between
+// boards; until then a board that finds nobody whose turn it is measures on. During a scan there is no whole pool, so
+// there it gives up after a few searches and takes the one that was up the longest time ago.
 async function findPortraits(draw) {
   const cell = boardCellSize(draw.cols, draw.rows);
-  const isPortrait = path => bigCellFor(path, cell) === 'tall';
+  const isPortrait = path => isMeasured(path) && bigCellFor(path, cell) === 'tall';
   const missing = draw.portraitsWanted - [...draw.locked, ...draw.paths].filter(isPortrait).length;
   if (missing <= 0) return [];
-  const used = new Set([...draw.locked, ...draw.paths, ...hist.stack.flatMap(entry => entry.slots)]);
-  const pool = new Set(draw.pool.map(image => image.path));
-  const found = shuffled([...imageShapes.keys()].filter(path => pool.has(path) && !used.has(path) && isPortrait(path)));
-  for (let search = 0; found.length < missing && search < PORTRAIT_SEARCHES; search++) {
-    const more = pickEvenlyFrom(draw.pool, PORTRAIT_SEARCH, new Set([...used, ...imageShapes.keys()]));
-    if (!more.length) break;
-    await measureImages(more);
-    found.push(...more.filter(isPortrait));
+  const used = new Set([...picturesInHistory(), ...[...draw.locked, ...draw.paths].map(Turns.pictureOf)]);
+  const isUnused = path => !used.has(Turns.pictureOf(path));
+  const pool = draw.pool.map(image => image.path);
+  for (let search = 0, before = Infinity; ; search++) {
+    const unknown = pool.filter(path => !isMeasured(path));
+    const { open, later } = Turns.next(pool.filter(isPortrait), !unknown.length && !draw.poolIsPartial);
+    const found = open.filter(isUnused);
+    const gaveUp = draw.poolIsPartial ? search >= PORTRAIT_SEARCHES : unknown.length >= before;
+    if (found.length >= missing || !unknown.length || gaveUp) {
+      return [...found, ...later.filter(isUnused)].slice(0, missing);
+    }
+    before = unknown.length;
+    await measureImages(shuffled(unknown).slice(0, PORTRAIT_SEARCH));
   }
-  return found.slice(0, missing);
+}
+
+// The portraits of a new random board have had their turn. A locked one is there anyway.
+function noteTurns(slots, layout) {
+  if (state.displayMode !== 'random' || !layout) return;
+  const cell = boardCellSize(layout.cols, layout.rows);
+  Turns.note(slots.filter(path => path && !isLocked(path) && bigCellFor(path, cell) === 'tall'));
+  setTimeout(studyPool, STUDY_DELAY_MS);
+}
+
+// Get to know the whole pool in the background, for the random boards: which images are upright, and which are copies
+// of each other.
+let isStudying = false;
+const compared = { paths: new Set(), at: -Infinity };
+
+async function studyPool() {
+  if (isStudying || state.poolIsPartial || state.displayMode !== 'random') return;
+  isStudying = true;
+  try {
+    while (portraitsWanted()) {
+      const some = state.allImages.map(image => image.path).filter(path => !isMeasured(path)).slice(0, STUDY_AT_ONCE);
+      if (!some.length) break;
+      await measureImages(some);
+      if (!some.some(isMeasured)) break;
+      some.forEach(measuredCut);
+      await new Promise(done => setTimeout(done, STUDY_PAUSE_MS));
+    }
+    const paths = state.allImages.map(image => image.path);
+    const added = paths.filter(path => !compared.paths.has(path)).length;
+    if (added >= COPIES_AT_ONCE || (added && performance.now() - compared.at > COPIES_EVERY_MS)) {
+      Turns.setCopies(await window.viewerAPI.findCopies(state.categorizedRoot, paths));
+      paths.forEach(path => compared.paths.add(path));
+      compared.at = performance.now();
+    }
+  } catch (error) {
+    console.error('Looking through the images failed:', error);
+  } finally {
+    isStudying = false;
+  }
 }
 
 // Read the shapes, and with cropping on the known crops too. Neither wakes the model.
@@ -953,6 +1015,10 @@ function claimBoard() {
 // ==============================
 // History
 // ==============================
+function picturesInHistory() {
+  return new Set(hist.stack.flatMap(entry => entry.slots).map(Turns.pictureOf));
+}
+
 function pushHistory(slots, chronoOffset) {
   hist.stack.splice(hist.pos + 1);                 // discard forward entries
   // Stamp the geo set these slots were drawn from. A board is a snapshot of one country, so the
@@ -2165,6 +2231,7 @@ function showPreparedBoard(plan, { byItself } = {}) {
   state.displayedSlots = [...plan.slots];
   state.displayedLayout = plan.layout || null;
   changeBoard(state.displayedSlots, { byItself });
+  if (!plan.fromHistory) noteTurns(state.displayedSlots, state.displayedLayout);
   pushHistory(state.displayedSlots, state.chronoOffset);
   rescheduleSlideshowTick();
   if (!state.slideshow) announce(`New set — ${plan.slots.filter(Boolean).length} images`);
@@ -2210,6 +2277,7 @@ function showDrawnBoard(draw, options) {
   state.displayedLayout = layout;
   if (options.rotate || options.isNew) changeBoard(slots, options);
   else renderGrid(slots);
+  noteTurns(slots, layout);
   pushHistory(slots, state.chronoOffset);
   rescheduleSlideshowTick();
   // Slideshow advances silently; an explicit new set is announced.
@@ -2790,8 +2858,9 @@ function syncEmptyState() {
   btnOpenEmpty.textContent = worldless ? 'Open Worlds' : unticked ? 'Choose Categories' : filtered ? 'Open View' : 'Add Folder';
 }
 
-function loadImagePool(images, label, mode, folder = null) {
+function loadImagePool(images, label, mode, { folder = null, partial = false } = {}) {
   clearSlideshowPreload();
+  state.poolIsPartial = partial;
   resetImageFailures();
   // The two sources no library filter has been over yet.
   if (mode === 'multi' || mode === 'favorites') {
@@ -4066,6 +4135,7 @@ function hasCategorizedScan() {
 
 function finalizeCategorizedImagePool(images, label) {
   clearSlideshowPreload();
+  state.poolIsPartial = false;
   resetImageFailures();
   state.allImages = [...images].sort((a, b) => b.modified - a.modified);
   state.folder = null;
@@ -4090,6 +4160,7 @@ function finalizeCategorizedImagePool(images, label) {
   } else {
     // The board stays, but the one prepared from the old pool is gone.
     scheduleSlideshowPreload();
+    setTimeout(studyPool, STUDY_DELAY_MS);
   }
   persistSettings();
 }
@@ -4148,7 +4219,7 @@ async function enterCategorizedMode(
     if (!filtered.length) return;
 
     state.categorizedRoot = root;
-    loadImagePool(filtered, baseName(root), 'categorized');
+    loadImagePool(filtered, baseName(root), 'categorized', { partial: true });
     partialPoolShown = true;
     settleEager(true);
   }).catch(() => null);
@@ -4208,6 +4279,7 @@ async function enterCategorizedMode(
       unlisten?.();
       settleEager(false);
       if (scanNumber === categorizedScanSequence) {
+        state.poolIsPartial = false; // also when the scan failed: more is not coming
         categorizedScanProgress = null;
         setFolderLoading(false);
       }
@@ -5064,17 +5136,29 @@ function restoreToHistory(hits, path) {
 // `index` is the slot it goes into: a tall or a wide cell gets another image of its shape where one is known, and
 // a merged one an image known to be sharp enough, rather one that has not been on a board lately.
 function pickReplacementImage(shownPaths, index) {
+  const path = findReplacementImage(shownPaths, index);
+  if (path) noteTurns([path], state.displayedLayout);
+  return path;
+}
+
+function findReplacementImage(shownPaths, index) {
   const source = boardSource();
   const layout = state.displayedLayout;
   const shape = BoardLayout.shapeAt(layout, index);
   if (shape) {
     const cell = boardCellSize(layout.cols, layout.rows);
     const suits = path => (shape === 'large' ? !isTooSmallFor(path, cell, shape) : bigCellFor(path, cell) === shape);
-    const fitting = source.filter(({ path }) => !shownPaths.has(path) && imageShapes.has(path) && suits(path));
-    const seen = new Set(hist.stack.flatMap(entry => entry.slots));
-    const unseen = fitting.filter(({ path }) => !seen.has(path));
+    const shown = new Set([...shownPaths].map(Turns.pictureOf));
+    const fitting = source.map(image => image.path)
+      .filter(path => !shown.has(Turns.pictureOf(path)) && imageShapes.has(path) && suits(path));
+    const seen = picturesInHistory();
+    const unseen = fitting.filter(path => !seen.has(Turns.pictureOf(path)));
     const from = unseen.length ? unseen : fitting;
-    if (from.length) return from[Math.floor(Math.random() * from.length)].path;
+    if (shape === 'tall' && portraitsWanted() && from.length) {
+      const { open, later } = Turns.next(from, false);
+      return [...open, ...later][0];
+    }
+    if (from.length) return from[Math.floor(Math.random() * from.length)];
   }
   return pickRandomFrom(source, 1, shownPaths)[0] || null;
 }
@@ -5898,7 +5982,7 @@ const imageCrops = new Map();     // path -> crop, or null for an image with no 
 const wantedCrops = new Set();    // paths this window has asked about
 const imageExtras = new Map();    // path -> { picture, face, faceSure }: where the main picture and the biggest face are
 const readyImages = new Set();    // paths known to show without UI, in every source
-const imageCuts = new WeakMap();  // img -> { key, w, h, x, y }
+const imageCuts = new WeakMap();  // img -> { key, left, top, w, h, x, y }, in px of the image but for x and y
 let cropLookup = null;
 
 function imageCrop(img) {
@@ -5941,7 +6025,7 @@ function updateImageCut(img, cell, coverMode) {
   const known = imageCuts.get(img);
   if (known && known.key === key) return known;
   const { rect, x, y } = AutoCrop.solve(crop, aspect, keep);
-  const cut = { key, w: rect[2] - rect[0], h: rect[3] - rect[1], x, y };
+  const cut = { key, left: rect[0], top: rect[1], w: rect[2] - rect[0], h: rect[3] - rect[1], x, y };
   imageCuts.set(img, cut);
   img.style.objectViewBox = AutoCrop.viewBox(rect, crop.w, crop.h);
   return cut;
@@ -5970,6 +6054,10 @@ function restingPan(img, cell) {
 // Whole images with their UI on are not what "ready" is about, so this needs the crop to be on.
 function prefersReadyImages() {
   return appSettings.autoCropUi && appSettings.autoCropPreferReady;
+}
+
+async function loadCopies() {
+  Turns.setCopies(await window.viewerAPI.knownCopies());
 }
 
 async function loadReadyImages() {
@@ -6606,6 +6694,7 @@ motion.menu(document.getElementById('animation-menu'), [
   { id: 'selectors', label: 'Sliding folder modes', title: 'In the Folder panel the mark slides to the mode you pick, and its options come in from that side' },
 ], 'settings-btn');
 document.getElementById('animation-menu').addEventListener('click', () => boardMotion.markOpen());
+window.viewerAPI.onImageWindowClosing(boardMotion.imageClosing);
 window.viewerAPI.onImageWindowClosed(boardMotion.imageClosed);
 
 btnModeRandom.addEventListener('click', () => setDisplayMode('random'));
@@ -7715,7 +7804,10 @@ armStartupWatchdog();
     syncAutoCropControls();
     // Before the first set is drawn, but never holding it up for long.
     await Promise.race([
-      loadReadyImages().catch(error => console.error('Failed to load ready images:', error)),
+      Promise.all([
+        loadReadyImages().catch(error => console.error('Failed to load ready images:', error)),
+        loadCopies().catch(error => console.error('Failed to load the known copies:', error)),
+      ]),
       new Promise(done => setTimeout(done, 1000)),
     ]);
     window.viewerAPI.onAutocropResult(view => {

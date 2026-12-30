@@ -118,17 +118,20 @@ const boardMotion = (() => {
     Promise.allSettled([rise.finished, opened]).then(() => rise.cancel());
   }
 
-  // Its image closes and shrinks back into it (image-home.js). `place` is where the image's window
-  // was, in px of this page. When that cannot be shown, the tile is up at once and set down.
-  function comeHome(cell, place) {
-    if (!motion.isOn('close') || imageHome(cell, place)) return;
-    const { flat, up } = raised(cell);
-    cell.animate([{ ...up, easing: 'ease-out' }, flat], 140);
+  // An image's window is about to close, and stays up until `letGo`. By then the image lies ready under
+  // it, and goes home to its tile (image-home.js). When that cannot be shown, the tile stays as it is.
+  // `place` is where the window is, in px of this page, and `view` the zoom and pan in it.
+  async function imageClosing({ path, place, view }, letGo) {
+    const cell = motion.isOn('close') && tileOf(path); // the board may have moved on
+    const goHome = cell && await imageHome(cell, path, place, view).catch(console.error);
+    await letGo();
+    goHome?.();
   }
 
   // The images that have a window of their own now. Their tiles wear a small grey corner.
   const openImages = new Set();
   function markOpen() {
+    checkFlightsHome();
     for (const cell of cells()) {
       const mark = cell.querySelector('.open-mark');
       const wanted = motion.isOn('opened') && openImages.has(pathOf(cell));
@@ -153,11 +156,9 @@ const boardMotion = (() => {
     markOpen();
   }
 
-  function imageClosed(path, place) {
+  function imageClosed(path) {
     openImages.delete(path);
     markOpen();
-    const cell = tileOf(path); // the board may have moved on
-    if (cell) comeHome(cell, place);
   }
 
   // The image of `cell` shrinks away over the grid. Returns what brings in the next one,
@@ -267,7 +268,7 @@ const boardMotion = (() => {
   }
 
   return {
-    favorited, locked, unlocked, swapped, lift, imageOpened, imageClosed, markOpen, leave,
+    favorited, locked, unlocked, swapped, lift, imageOpened, imageClosing, imageClosed, markOpen, leave,
     edge, edgeOff, zoomLimit, zoomLimitOff, wave, clear,
   };
 })();

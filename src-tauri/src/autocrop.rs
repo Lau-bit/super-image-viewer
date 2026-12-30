@@ -300,7 +300,19 @@ fn append(path: &Path, text: &str) -> std::io::Result<()> {
     fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(text.as_bytes())
 }
 
-fn content_key(path: &str) -> Option<String> {
+/// What is left of each image without its UI, as left, top, right and bottom in parts of 1. `None` for one that is
+/// shown whole or was not looked at yet.
+pub fn frames<'a>(app: &AppHandle, keys: impl Iterator<Item = &'a String>) -> Result<Vec<Option<[f32; 4]>>, String> {
+    let cache = lock(&engine(app)?.cache);
+    let parts = |crop: &Crop| {
+        let (w, h) = (crop.w.max(1) as f32, crop.h.max(1) as f32);
+        let [left, top, right, bottom] = crop.frame.map(|side| side as f32);
+        [left / w, top / h, right / w, bottom / h].map(|part| part.clamp(0.0, 1.0))
+    };
+    Ok(keys.map(|key| cache.known.get(key)?.crop.as_ref().map(parts)).collect())
+}
+
+pub fn content_key(path: &str) -> Option<String> {
     let path = Path::new(path);
     let size = fs::metadata(path).ok().filter(|meta| meta.is_file())?.len();
     categorizer_hash_file(path, size).ok()
